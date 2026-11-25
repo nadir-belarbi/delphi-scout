@@ -1,0 +1,28 @@
+# Secrets & local environment — NEVER commit API keys or wallets
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Runtime logs, telemetry & local state
+logs/*.jsonl
+logs/*.json
+logs/*.log
+!logs/.gitkeep
+data/
+tmp/
+*.tmp
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

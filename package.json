@@ -1,0 +1,37 @@
+{
+  "name": "trilingual-evidence-scout",
+  "version": "1.0.0",
+  "description": "TriLingual Evidence Scout — Multilingual (EN/AR/FR/ES) primary-source evidence mining agent, Information-Gain Gatekeeper, DX telemetry kit, and dark-mode Control Deck for the Gensyn Delphi Agent Arena: Evidence Mining competition.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx src/server/index.ts",
+    "start": "node dist/server/index.js",
+    "scout": "tsx src/cli.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "keywords": [
+    "gensyn",
+    "delphi",
+    "evidence-mining",
+    "prediction-markets",
+    "ai-agent",
+    "multilingual",
+    "dorahacks"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@gensyn-ai/gensyn-delphi-sdk": "^2.4.0",
+    "dotenv": "^16.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

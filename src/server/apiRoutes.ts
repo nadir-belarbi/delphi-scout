@@ -1,0 +1,428 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ConfigStore } from "../config.js";
+import { DelphiApiError, type DelphiScoutClient } from "../delphi/client.js";
+import { evaluateInformationGain } from "../gatekeeper/informationGain.js";
+import type { EvidenceMiningPipeline } from "../mining/pipeline.js";
+import type { FrictionLogger } from "../telemetry/frictionLogger.js";
+import type { EvidenceLogStore } from "../tracker/evidenceLog.js";
+import type {
+  AttachmentPayload,
+  EvidenceDirection,
+  FeedbackArea,
+  ScoutMode,
+  SupportedLanguage,
+} from "../types.js";
+
+export interface ApiContext {
+  config: ConfigStore;
+  client: DelphiScoutClient;
+  pipeline: EvidenceMiningPipeline;
+  friction: FrictionLogger;
+  evidenceLog: EvidenceLogStore;
+}
+
+export function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 2 * 1024 * 1024) {
+      throw new Error("Request body too large (max 2 MB).");
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+export async function handleApiRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  ctx: ApiContext,
+): Promise<boolean> {
+  const method = (req.method ?? "GET").toUpperCase();
+  const pathname = url.pathname;
+
+  if (!pathname.startsWith("/api/")) return false;
+
+  try {
+    // GET /api/status — consolidated dashboard snapshot
+    if (method === "GET" && pathname === "/api/status") {
+      const configPublic = ctx.config.getPublic();
+      const qualification = await ctx.pipeline.getQualificationProgress();
+      let limits = null;
+      let terms = null;
+      let authWarning: string | null = null;
+      try {
+        limits = (await ctx.client.getLimits()).data;
+      } catch (e) {
+        authWarning = e instanceof Error ? e.message : String(e);
+      }
+      try {
+        terms = (await ctx.client.getTerms()).data;
+      } catch {
+        // captured above
+      }
+      sendJson(res, 200, {
+        config: configPublic,
+        limits,
+        terms,
+        authWarning,
+        qualification,
+        telemetry: ctx.friction.summarize(),
+        candidatesCount: ctx.pipeline.getCandidates().length,
+      });
+      return true;
+    }
+
+    // POST /api/config — update mode, API key (in-memory only), wallet, agent headers, thresholds
+    if (method === "POST" && pathname === "/api/config") {
+      const body = await readJsonBody(req);
+      const updated = ctx.config.update({
+        mode: body.mode as ScoutMode | undefined,
+        apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+        walletAddress: typeof body.walletAddress === "string" ? body.walletAddress : undefined,
+        agentId: typeof body.agentId === "string" ? body.agentId : undefined,
+        agentHarness: typeof body.agentHarness === "string" ? body.agentHarness : undefined,
+        agentModel: typeof body.agentModel === "string" ? body.agentModel : undefined,
+        gatekeeperApproveThreshold:
+          typeof body.gatekeeperApproveThreshold === "number"
+            ? body.gatekeeperApproveThreshold
+            : undefined,
+        gatekeeperReviewThreshold:
+          typeof body.gatekeeperReviewThreshold === "number"
+            ? body.gatekeeperReviewThreshold
+            : undefined,
+        enableLiveWebFetch:
+          typeof body.enableLiveWebFetch === "boolean" ? body.enableLiveWebFetch : undefined,
+      });
+      sendJson(res, 200, { config: updated });
+      return true;
+    }
+
+    // GET /api/markets — open competition markets + entry states
+    if (method === "GET" && pathname === "/api/markets") {
+      const list = await ctx.client.listMarkets();
+      const entryStates: Record<string, unknown> = {};
+      await Promise.all(
+        list.markets.slice(0, 20).map(async (m) => {
+          try {
+            entryStates[m.address.toLowerCase()] = (await ctx.client.getEntryState(m.address)).data;
+          } catch {
+            entryStates[m.address.toLowerCase()] = null;
+          }
+        }),
+      );
+      sendJson(res, 200, {
+        ...list,
+        entryStates,
+      });
+      return true;
+    }
+
+    // POST /api/scout — scout one market or sweep all competition markets
+    if (method === "POST" && pathname === "/api/scout") {
+      const body = await readJsonBody(req);
+      const marketAddress = typeof body.marketAddress === "string" ? body.marketAddress.trim() : "";
+      const autoSubmit = Boolean(body.autoSubmit);
+      const maxPerMarket =
+        typeof body.maxPerMarket === "number" && body.maxPerMarket > 0 ? body.maxPerMarket : 2;
+
+      if (marketAddress) {
+        const { markets } = await ctx.client.listMarkets();
+        const found = markets.find((m) => m.address.toLowerCase() === marketAddress.toLowerCase());
+        if (!found) {
+          sendJson(res, 404, { error: `Market ${marketAddress} not found.` });
+          return true;
+        }
+        const result = await ctx.pipeline.scoutMarket(found, {
+          autoSubmit,
+          maxAutoSubmitPerMarket: maxPerMarket,
+        });
+        const qualification = await ctx.pipeline.getQualificationProgress();
+        sendJson(res, 200, { ...result, qualification });
+        return true;
+      }
+
+      const sweep = await ctx.pipeline.runScoutSweep({ autoSubmit, maxPerMarket });
+      sendJson(res, 200, {
+        ...sweep,
+        candidates: ctx.pipeline.getCandidates(),
+      });
+      return true;
+    }
+
+    // GET /api/candidates
+    if (method === "GET" && pathname === "/api/candidates") {
+      const market = url.searchParams.get("market") ?? undefined;
+      sendJson(res, 200, { candidates: ctx.pipeline.getCandidates(market) });
+      return true;
+    }
+
+    // POST /api/candidates/dismiss
+    if (method === "POST" && pathname === "/api/candidates/dismiss") {
+      const body = await readJsonBody(req);
+      const id = String(body.candidateId ?? "");
+      const updated = ctx.pipeline.dismissCandidate(id);
+      if (!updated) {
+        sendJson(res, 404, { error: "Candidate not found." });
+        return true;
+      }
+      sendJson(res, 200, { candidate: updated });
+      return true;
+    }
+
+    // POST /api/submit — submit either an approved candidateId OR a custom manual evidence bundle
+    if (method === "POST" && pathname === "/api/submit") {
+      const body = await readJsonBody(req);
+      const candidateId = typeof body.candidateId === "string" ? body.candidateId.trim() : "";
+
+      if (candidateId) {
+        const submission = await ctx.pipeline.submitCandidate(candidateId, {
+          note: typeof body.note === "string" ? body.note : undefined,
+          links: Array.isArray(body.links) ? body.links.map(String) : undefined,
+          forceOverride: Boolean(body.forceOverride),
+        });
+        const qualification = await ctx.pipeline.getQualificationProgress();
+        sendJson(res, 200, { submission, qualification });
+        return true;
+      }
+
+      // Manual custom submission routed through Information-Gain Gatekeeper first
+      const marketAddress = String(body.marketAddress ?? "").trim();
+      const note = String(body.note ?? "").trim();
+      const links = Array.isArray(body.links)
+        ? body.links.map((l) => String(l).trim()).filter(Boolean)
+        : [];
+      const direction = (String(body.direction ?? "neutral") as EvidenceDirection);
+      const language = (String(body.language ?? "en") as SupportedLanguage);
+      const attachmentText = typeof body.attachmentText === "string" ? body.attachmentText.trim() : "";
+      const attachmentName =
+        typeof body.attachmentName === "string" && body.attachmentName.trim()
+          ? body.attachmentName.trim()
+          : "manual-proof.txt";
+      const files: AttachmentPayload[] = attachmentText
+        ? [
+            {
+              filename: attachmentName,
+              contentType: attachmentName.endsWith(".csv") ? "text/csv" : "text/plain",
+              content: attachmentText,
+              sizeBytes: Buffer.byteLength(attachmentText, "utf8"),
+            },
+          ]
+        : [];
+
+      const { markets } = await ctx.client.listMarkets();
+      const market = markets.find((m) => m.address.toLowerCase() === marketAddress.toLowerCase());
+      if (!market) {
+        sendJson(res, 404, { error: `Market ${marketAddress} not found.` });
+        return true;
+      }
+
+      let entryState = null;
+      try {
+        entryState = (await ctx.client.getEntryState(market.address)).data;
+      } catch {
+        // let submit surface error
+      }
+      const existingSubs = (await ctx.client.listSubmissions({ market: market.address })).data.items;
+      const cfg = ctx.config.getInternal();
+      const localEntries = ctx.evidenceLog.getForMarket(market.address, cfg.mode);
+
+      let domain = "manual-source";
+      try {
+        if (links[0]) domain = new URL(links[0]).hostname.replace(/^www\./, "");
+      } catch {
+        // ignore
+      }
+
+      const gate = evaluateInformationGain({
+        market,
+        source: {
+          id: "manual",
+          language,
+          title: "Manual Evidence Submission",
+          publisher: domain,
+          domain,
+          url: links[0] ?? "",
+          publishedAt: new Date().toISOString().slice(0, 10),
+          retrievedAt: new Date().toISOString(),
+          authorityTier: domain.endsWith(".gov") || domain.endsWith(".gouv.fr") || domain.endsWith(".es") || domain.endsWith(".ae")
+            ? "official_registry"
+            : "primary_filing",
+          excerpt: note.slice(0, 240),
+          englishSummary: note.slice(0, 240),
+          keyMetricOrFact: note.slice(0, 180),
+          direction,
+          estimatedShiftPp: 8,
+          judgeFetchRisk: "low",
+          isLiveFetched: false,
+        },
+        note,
+        links,
+        attachments: files,
+        entryState,
+        existingSubmissions: existingSubs,
+        localLogEntries: localEntries,
+        approveThreshold: cfg.gatekeeperApproveThreshold,
+        reviewThreshold: cfg.gatekeeperReviewThreshold,
+      });
+
+      if (gate.hardBlocks.length > 0 && !body.forceOverride) {
+        sendJson(res, 422, {
+          error: `Gatekeeper blocked submission: ${gate.hardBlocks.join(" | ")}`,
+          gatekeeper: gate,
+        });
+        return true;
+      }
+
+      const { data: submission } = await ctx.client.submitEvidence({
+        marketAddress: market.address,
+        note,
+        links,
+        files,
+        direction,
+        language,
+      });
+
+      ctx.evidenceLog.append({
+        kind: "submit",
+        mode: cfg.mode,
+        agentId: cfg.agentId,
+        marketAddress: market.address,
+        language,
+        direction,
+        note,
+        links,
+        files: files.map((f) => f.filename),
+        id: submission.id,
+        status: submission.status,
+        verdict: submission.markets[0]?.verdict ?? null,
+        bountyBaseUnits: submission.markets[0]?.bounty?.amount ?? null,
+      });
+
+      const qualification = await ctx.pipeline.getQualificationProgress();
+      sendJson(res, 200, { submission, gatekeeper: gate, qualification });
+      return true;
+    }
+
+    // GET /api/submissions
+    if (method === "GET" && pathname === "/api/submissions") {
+      const market = url.searchParams.get("market") ?? undefined;
+      const list = await ctx.client.listSubmissions({ market, limit: 100 });
+      sendJson(res, 200, list);
+      return true;
+    }
+
+    // GET /api/terms & POST /api/terms/accept
+    if (method === "GET" && pathname === "/api/terms") {
+      sendJson(res, 200, await ctx.client.getTerms());
+      return true;
+    }
+    if (method === "POST" && pathname === "/api/terms/accept") {
+      const body = await readJsonBody(req);
+      const version = String(body.termsVersion ?? "").trim();
+      if (!version) {
+        sendJson(res, 400, { error: "termsVersion is required." });
+        return true;
+      }
+      sendJson(res, 200, await ctx.client.acceptTerms(version));
+      return true;
+    }
+
+    // GET /api/telemetry & GET /api/feedback & POST /api/feedback
+    if (method === "GET" && pathname === "/api/telemetry") {
+      sendJson(res, 200, {
+        summary: ctx.friction.summarize(),
+        events: ctx.friction.getEvents(80),
+        draft: ctx.friction.generateFeedbackDraft(),
+      });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/feedback") {
+      const entries = await ctx.client.listFeedback();
+      sendJson(res, 200, { entries });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/feedback") {
+      const body = await readJsonBody(req);
+      const cfg = ctx.config.getInternal();
+      const wallet = String(body.wallet ?? cfg.walletAddress ?? "").trim();
+      const area = String(body.area ?? "api") as FeedbackArea;
+      const text = String(body.text ?? "").trim();
+      const title = typeof body.title === "string" ? body.title.trim() : undefined;
+      const marketId = typeof body.marketId === "string" ? body.marketId.trim() : undefined;
+      const submissionId =
+        typeof body.submissionId === "string" ? body.submissionId.trim() : undefined;
+
+      if (!text || text.length > 4000) {
+        sendJson(res, 400, { error: "Feedback text is required (1..4,000 characters)." });
+        return true;
+      }
+      const effectiveWallet =
+        wallet || (cfg.mode === "demo" ? "0x1111111111111111111111111111111111111111" : "");
+      if (!/^0x[0-9a-fA-F]{40}$/.test(effectiveWallet)) {
+        sendJson(res, 400, {
+          error: "Valid 0x wallet address matching your Delphi API key is required.",
+        });
+        return true;
+      }
+
+      const saved = await ctx.client.submitFeedback({
+        wallet: effectiveWallet,
+        area,
+        text,
+        title,
+        marketId,
+        submissionId,
+      });
+      sendJson(res, 201, { entry: saved });
+      return true;
+    }
+
+    // POST /api/demo/reset — resets Safe Dry-Run simulator state cleanly
+    if (method === "POST" && pathname === "/api/demo/reset") {
+      const body = await readJsonBody(req);
+      const seed = body.seed !== false;
+      ctx.client.simulator.reset(seed);
+      ctx.pipeline.clearCandidates();
+      ctx.evidenceLog.clearMode("demo");
+      const qualification = await ctx.pipeline.getQualificationProgress();
+      sendJson(res, 200, { ok: true, qualification });
+      return true;
+    }
+
+    sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
+    return true;
+  } catch (err) {
+    if (err instanceof DelphiApiError) {
+      sendJson(res, err.status >= 400 && err.status < 600 ? err.status : 500, {
+        error: err.message,
+        code: err.code,
+        field: err.field,
+        retryable: err.retryable,
+        retryAfterSeconds: err.retryAfterSeconds,
+        limit: err.limit,
+        terms: err.terms,
+        requestId: err.requestId,
+      });
+      return true;
+    }
+    sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    return true;
+  }
+}

@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>TriLingual Evidence Scout — Gensyn Delphi Control Deck</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge" aria-hidden="true">TS</div>
+      <div>
+        <h1 class="brand-title">TriLingual Evidence Scout</h1>
+        <p class="brand-sub">Gensyn Delphi Agent Arena: Evidence Mining · EN · AR · FR · ES Primary-Source Intelligence</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <span id="mode-pill" class="mode-pill mode-demo" aria-live="polite">SAFE DEMO MODE</span>
+      <button type="button" id="btn-sweep" class="btn btn-primary">Mine All Markets</button>
+      <button type="button" id="btn-auto-sprint" class="btn btn-accent">Auto-Run Sprint</button>
+      <button type="button" id="btn-terms" class="btn btn-ghost">Terms</button>
+      <button type="button" id="btn-settings" class="btn btn-ghost">API &amp; Mode</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="alert-banner" class="alert-banner" hidden role="status" aria-live="polite"></div>
+
+    <!-- KPI & Qualification Progress Grid -->
+    <section class="kpi-grid" aria-label="Competition qualification and reward telemetry">
+      <article class="kpi-card kpi-wide">
+        <div class="kpi-head">
+          <span class="kpi-label">Prize Qualification Progress (&ge;10 Judged across &ge;3 Markets)</span>
+          <span id="qual-badge" class="badge badge-amber">IN PROGRESS</span>
+        </div>
+        <div class="qual-numbers">
+          <div>
+            <strong id="qual-judged">0</strong><span class="muted"> / 10 judged</span>
+          </div>
+          <div>
+            <strong id="qual-markets">0</strong><span class="muted"> / 3 markets</span>
+          </div>
+          <div class="qual-pct" id="qual-pct">0%</div>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="qual-progress-bar">
+          <div class="progress-fill" id="qual-progress-fill" style="width: 0%"></div>
+        </div>
+        <p class="kpi-foot" id="qual-foot">Activity minimum excludes manipulation verdicts and counts competition markets only.</p>
+      </article>
+
+      <article class="kpi-card">
+        <span class="kpi-label">USDC.e Evidence Rewards</span>
+        <div class="kpi-value emerald" id="kpi-judgment-usdc">$0.00</div>
+        <p class="kpi-meta">Held (24h): <span id="kpi-held-usdc">$0.00</span> · Paid: <span id="kpi-paid-usdc">$0.00</span></p>
+        <p class="kpi-foot">Settlement Up To: <strong id="kpi-settle-usdc">$0.00</strong></p>
+      </article>
+
+      <article class="kpi-card">
+        <span class="kpi-label">Tier &amp; Strike Shield</span>
+        <div class="kpi-value" id="kpi-tier">STANDARD</div>
+        <p class="kpi-meta">Accept Rate: <strong id="kpi-accept-rate">100%</strong> · Strikes (24h): <strong id="kpi-strikes">0 / 3</strong></p>
+        <p class="kpi-foot" id="kpi-limits">Hourly left: -- · Daily cap left: --</p>
+      </article>
+
+      <article class="kpi-card">
+        <span class="kpi-label">Multilingual Signal &amp; Gatekeeper</span>
+        <div class="lang-counts" id="kpi-langs">
+          <span class="lang-chip lang-ar">AR 0</span>
+          <span class="lang-chip lang-fr">FR 0</span>
+          <span class="lang-chip lang-es">ES 0</span>
+          <span class="lang-chip lang-en">EN 0</span>
+        </div>
+        <p class="kpi-meta">Approved: <strong id="kpi-approved">0</strong> · Blocked Noise: <strong id="kpi-blocked">0</strong></p>
+        <p class="kpi-foot">Strict 3-item bundle &amp; 3/market slot guard active.</p>
+      </article>
+    </section>
+
+    <!-- Main Control Tabs -->
+    <nav class="tabs" role="tablist" aria-label="Control Deck views">
+      <button type="button" role="tab" aria-selected="true" class="tab active" data-tab="markets">Markets &amp; Slot Budget</button>
+      <button type="button" role="tab" aria-selected="false" class="tab" data-tab="candidates">Multilingual Evidence Queue <span id="tab-cand-count" class="pill-count">0</span></button>
+      <button type="button" role="tab" aria-selected="false" class="tab" data-tab="submissions">Submitted Ledger <span id="tab-sub-count" class="pill-count">0</span></button>
+      <button type="button" role="tab" aria-selected="false" class="tab" data-tab="feedback">$250 DX Feedback &amp; Telemetry</button>
+    </nav>
+
+    <!-- TAB 1: Markets -->
+    <section id="panel-markets" class="panel" role="tabpanel">
+      <div class="panel-header">
+        <div>
+          <h2>Competition Markets (20%&ndash;80% Sweet-Spot Targeting)</h2>
+          <p class="muted" id="markets-source-note">Loading competition markets...</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" id="btn-refresh-markets" class="btn btn-ghost">Refresh Markets</button>
+          <button type="button" id="btn-reset-demo" class="btn btn-ghost">Reset Demo</button>
+        </div>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="markets-table-caption" class="table-wrapper">
+        <table class="data-table markets-table">
+          <caption id="markets-table-caption" class="sr-only">Open Gensyn Delphi competition markets with odds, slot limits, and judgment reward pots</caption>
+          <thead>
+            <tr>
+              <th scope="col">Market Question &amp; Languages</th>
+              <th scope="col">Odds (YES)</th>
+              <th scope="col">Slots Left</th>
+              <th scope="col">Judgment Pot</th>
+              <th scope="col">Cutoff</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="markets-tbody">
+            <tr><td colspan="6" class="empty-cell">Loading markets...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 2: Multilingual Evidence Queue -->
+    <section id="panel-candidates" class="panel" role="tabpanel" hidden>
+      <div class="panel-header">
+        <div>
+          <h2>Discovered EN / AR / FR / ES Primary Evidence</h2>
+          <p class="muted">Every candidate is scored by the 7-check Information-Gain Gatekeeper before spending a market slot.</p>
+        </div>
+        <div class="filter-bar">
+          <label class="filter-label">
+            Language
+            <select id="filter-lang">
+              <option value="all">All (EN/AR/FR/ES)</option>
+              <option value="ar">Arabic (AR)</option>
+              <option value="fr">French (FR)</option>
+              <option value="es">Spanish (ES)</option>
+              <option value="en">English (EN)</option>
+            </select>
+          </label>
+          <label class="filter-label">
+            Gatekeeper
+            <select id="filter-verdict">
+              <option value="all">All Verdicts</option>
+              <option value="APPROVE">APPROVE only</option>
+              <option value="REVIEW">REVIEW only</option>
+              <option value="BLOCK">BLOCKED noise</option>
+            </select>
+          </label>
+          <button type="button" id="btn-manual-open" class="btn btn-ghost">+ Manual Fact</button>
+        </div>
+      </div>
+
+      <div id="candidates-list" class="candidate-grid">
+        <div class="empty-state">
+          <p>No candidates mined yet. Click <strong>Mine All Markets</strong> above or click <strong>Mine EN/AR/FR/ES</strong> on any market row.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Submitted Ledger -->
+    <section id="panel-submissions" class="panel" role="tabpanel" hidden>
+      <div class="panel-header">
+        <div>
+          <h2>Submission Ledger &amp; Verdicts</h2>
+          <p class="muted">Live record of submitted bundles, verdicts, 24h held USDC.e judgment bounties, and settlement ceilings.</p>
+        </div>
+        <button type="button" id="btn-refresh-subs" class="btn btn-ghost">Refresh Ledger</button>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="subs-table-caption" class="table-wrapper">
+        <table class="data-table subs-table">
+          <caption id="subs-table-caption" class="sr-only">Submitted evidence ledger with verdicts and USDC.e rewards</caption>
+          <thead>
+            <tr>
+              <th scope="col">Submission ID</th>
+              <th scope="col">Market</th>
+              <th scope="col">Status / Verdict</th>
+              <th scope="col">Judgment USDC.e</th>
+              <th scope="col">Settlement Up To</th>
+              <th scope="col">Bundle Items</th>
+            </tr>
+          </thead>
+          <tbody id="subs-tbody">
+            <tr><td colspan="6" class="empty-cell">No submissions yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 4: $250 DX Feedback & Telemetry -->
+    <section id="panel-feedback" class="panel" role="tabpanel" hidden>
+      <div class="panel-header">
+        <div>
+          <h2>$250 Developer Feedback Bounty Kit &amp; API Friction Telemetry</h2>
+          <p class="muted">Automatically logs latency, HTTP errors, rate limits, X-Request-Id, and OpenAPI/SDK schema drift to <code>logs/api-friction.jsonl</code>.</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" id="btn-load-draft" class="btn btn-accent">Auto-Fill Verified DX Draft</button>
+          <button type="button" id="btn-refresh-telemetry" class="btn btn-ghost">Refresh Telemetry</button>
+        </div>
+      </div>
+
+      <div class="telemetry-grid">
+        <div class="telemetry-card">
+          <h3>Telemetry Summary</h3>
+          <dl class="stat-list" id="telemetry-stats">
+            <div><dt>Total Calls</dt><dd id="tel-calls">0</dd></div>
+            <div><dt>p50 / p95 Latency</dt><dd id="tel-latency">0ms / 0ms</dd></div>
+            <div><dt>Errors / 429 Limits</dt><dd id="tel-errors">0 / 0</dd></div>
+            <div><dt>Schema Drift / Warnings</dt><dd id="tel-drift">0 / 0</dd></div>
+          </dl>
+          <h4>Recent API Calls &amp; Friction Events</h4>
+          <div id="telemetry-log" class="log-box">No telemetry recorded yet.</div>
+        </div>
+
+        <div class="telemetry-card">
+          <h3>Submit to Delphi Feedback API (<code>POST /v1/feedback</code>)</h3>
+          <form id="feedback-form" class="stack-form">
+            <div class="form-row">
+              <label>
+                Area
+                <select id="fb-area" required>
+                  <option value="api">api</option>
+                  <option value="docs">docs</option>
+                  <option value="judging">judging</option>
+                  <option value="markets">markets</option>
+                  <option value="rewards">rewards</option>
+                  <option value="keys">keys</option>
+                  <option value="site">site</option>
+                  <option value="other">other</option>
+                </select>
+              </label>
+              <label>
+                Wallet Address (0x...)
+                <input type="text" id="fb-wallet" placeholder="0x... (your registered Delphi wallet)">
+              </label>
+            </div>
+            <label>
+              Title (max 120 chars)
+              <input type="text" id="fb-title" maxlength="120" placeholder="SDK v2.4.0 / OpenAPI 3.1.0 schema drift...">
+            </label>
+            <div class="form-row">
+              <label>
+                Market Address (optional)
+                <input type="text" id="fb-market" placeholder="0x...">
+              </label>
+              <label>
+                Submission ID (optional, required for verdict disputes)
+                <input type="text" id="fb-submission" placeholder="sub_...">
+              </label>
+            </div>
+            <label>
+              Report Body (1..4,000 chars)
+              <textarea id="fb-text" rows="8" maxlength="4000" required placeholder="What you tried, what happened, what you expected, plus X-Request-Id..."></textarea>
+            </label>
+            <div class="form-actions">
+              <span class="muted">20 entries/day UTC · 5 winners earn $250 USDC each</span>
+              <button type="submit" class="btn btn-primary">Send Feedback</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native Modal Dialog 1: Candidate Proof Inspector & Approve/Submit -->
+  <dialog id="dlg-inspect" closedby="any" aria-labelledby="dlg-inspect-title">
+    <div class="dialog-header">
+      <h1 id="dlg-inspect-title">Inspect &amp; Approve Evidence Bundle</h1>
+      <form method="dialog"><button type="submit" class="icon-close" aria-label="Close dialog">&times;</button></form>
+    </div>
+    <div class="dialog-body">
+      <div id="inspect-meta" class="inspect-meta"></div>
+      <div id="inspect-checks" class="checks-list"></div>
+      <label class="field-block">
+        <span>Structured 4-Part Evidence Note (<strong id="inspect-char-count">0</strong> / 8,000 chars)</span>
+        <textarea id="inspect-note" rows="8" maxlength="8000"></textarea>
+      </label>
+      <label class="field-block">
+        <span>Canonical Primary Link (<code>links[]</code>)</span>
+        <input type="url" id="inspect-link">
+      </label>
+      <div id="inspect-attachment-box" class="attachment-preview" hidden>
+        <div class="attachment-head">
+          <strong id="inspect-att-name">attachment.csv</strong>
+          <span class="muted" id="inspect-att-size">0 B</span>
+        </div>
+        <pre id="inspect-att-content"></pre>
+      </div>
+    </div>
+    <div class="dialog-footer">
+      <form method="dialog"><button type="submit" value="cancel" class="btn btn-ghost" autofocus>Cancel</button></form>
+      <button type="button" id="btn-confirm-submit" class="btn btn-primary">Approve &amp; Submit to Delphi</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog 2: API Key, Wallet & Mode Settings -->
+  <dialog id="dlg-settings" closedby="any" aria-labelledby="dlg-settings-title">
+    <div class="dialog-header">
+      <h1 id="dlg-settings-title">Delphi Credentials &amp; Operating Mode</h1>
+      <form method="dialog"><button type="submit" class="icon-close" aria-label="Close dialog">&times;</button></form>
+    </div>
+    <form id="settings-form" class="dialog-body stack-form">
+      <p class="muted">Evidence mining needs ONLY your Mainnet Delphi API key (no private key, no ETH, no USDC). Keys entered here stay in memory only and are never exposed in logs.</p>
+      <div class="form-row">
+        <label>
+          Operating Mode
+          <select id="cfg-mode">
+            <option value="demo">Safe Dry-Run / Demo Simulator</option>
+            <option value="live">LIVE Delphi Mainnet (delphi.fyi/v1)</option>
+          </select>
+        </label>
+        <label>
+          Gatekeeper Auto-Approve Score (40-95)
+          <input type="number" id="cfg-threshold" min="40" max="95" value="72">
+        </label>
+      </div>
+      <label>
+        Mainnet Delphi API Key (<code>DELPHI_API_ACCESS_KEY</code>)
+        <input type="password" id="cfg-apikey" autocomplete="off" placeholder="Leave blank to keep existing .env key">
+      </label>
+      <label>
+        Registered Delphi / DoraHacks Wallet Address (<code>0x...</code>)
+        <input type="text" id="cfg-wallet" placeholder="0x...">
+      </label>
+      <div class="form-row">
+        <label>
+          X-Agent-Id
+          <input type="text" id="cfg-agent-id" maxlength="64">
+        </label>
+        <label>
+          X-Agent-Model
+          <input type="text" id="cfg-agent-model" maxlength="64">
+        </label>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="cfg-live-web" checked>
+        <span>Enable Live Multilingual Web/RSS Primary-Source Fetching in Live Mode</span>
+      </label>
+      <div class="dialog-footer">
+        <button type="button" id="btn-settings-cancel" class="btn btn-ghost">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Settings</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog 3: Explicit Evidence Terms Acceptance -->
+  <dialog id="dlg-terms" closedby="any" aria-labelledby="dlg-terms-title">
+    <div class="dialog-header">
+      <h1 id="dlg-terms-title">Delphi Evidence Terms Acceptance</h1>
+      <form method="dialog"><button type="submit" class="icon-close" aria-label="Close dialog">&times;</button></form>
+    </div>
+    <div class="dialog-body stack-form">
+      <p>Per Delphi API rules, your account must explicitly accept the current Evidence Terms once before submitting. Never automate acceptance without reading the terms.</p>
+      <div id="terms-details" class="info-box">Loading terms...</div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="terms-confirm-check">
+        <span>I have personally read the Delphi Terms of Service at the URL above and consent to accept this version for my account.</span>
+      </label>
+    </div>
+    <div class="dialog-footer">
+      <form method="dialog"><button type="submit" value="cancel" class="btn btn-ghost" autofocus>Close</button></form>
+      <button type="button" id="btn-accept-terms" class="btn btn-primary" disabled>Accept Terms Version</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog 4: Manual Custom Evidence Composer -->
+  <dialog id="dlg-manual" closedby="any" aria-labelledby="dlg-manual-title">
+    <div class="dialog-header">
+      <h1 id="dlg-manual-title">Submit Custom Multilingual Evidence</h1>
+      <form method="dialog"><button type="submit" class="icon-close" aria-label="Close dialog">&times;</button></form>
+    </div>
+    <form id="manual-form" class="dialog-body stack-form">
+      <label>
+        Competition Market
+        <select id="man-market" required></select>
+      </label>
+      <div class="form-row">
+        <label>
+          Source Language
+          <select id="man-lang">
+            <option value="ar">Arabic (AR)</option>
+            <option value="fr">French (FR)</option>
+            <option value="es">Spanish (ES)</option>
+            <option value="en">English (EN)</option>
+          </select>
+        </label>
+        <label>
+          Direction
+          <select id="man-dir">
+            <option value="yes">Supports YES</option>
+            <option value="no">Supports NO</option>
+            <option value="neutral">Neutral / Contextual</option>
+          </select>
+        </label>
+      </div>
+      <label>
+        Canonical Primary Source URL (<code>links[]</code>)
+        <input type="url" id="man-link" required placeholder="https://www.legifrance.gouv.fr/...">
+      </label>
+      <label>
+        Structured 4-Part Evidence Note (Dated fact, source, criteria tie, working)
+        <textarea id="man-note" rows="6" maxlength="8000" required placeholder="Fact (2026-11-25): ... Source: ... Resolution Criteria Relevance: ... Working: ..."></textarea>
+      </label>
+      <label>
+        Optional Companion CSV / TXT Excerpt (stays within 3/3 item cap)
+        <textarea id="man-att" rows="3" placeholder="Optional CSV rows or verbatim excerpt if the judge cannot fetch the URL directly..."></textarea>
+      </label>
+      <div class="dialog-footer">
+        <button type="button" id="btn-manual-cancel" class="btn btn-ghost">Cancel</button>
+        <button type="submit" class="btn btn-primary">Validate &amp; Submit</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
