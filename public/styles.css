@@ -316,6 +316,7 @@ code, pre {
   font-size: 1.65rem;
   font-weight: 800;
   letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
 }
 
 .kpi-value.emerald {
@@ -394,19 +395,85 @@ code, pre {
   color: var(--text-muted);
 }
 
-/* ── Tabs ────────────────────────────────────────────────────────────────── */
-.tabs {
+/* ── Catalyst-Clock Sniper Autopilot Strip ───────────────────────────── */
+.autopilot-strip {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.85rem 1rem;
+  margin-bottom: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.autopilot-strip.autopilot-on {
+  border-color: rgba(16, 185, 129, 0.45);
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.14);
+}
+
+.autopilot-head {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.autopilot-status-line {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.86rem;
+}
+
+.catalyst-row, .scorecard-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.catalyst-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.22rem 0.55rem;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  background: rgba(34, 211, 238, 0.1);
+  border: 1px solid rgba(34, 211, 238, 0.25);
+  color: #bae6fd;
+}
+
+.catalyst-chip.burst-now {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(16, 185, 129, 0.55);
+  color: #6ee7b7;
+  font-weight: 700;
+}
+
+/* ── Tabs (single-row scrollable + forced-colors-safe ::after underline) ── */
+.tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scroll-snap-type: inline proximity;
+  scrollbar-width: none;
   gap: 0.4rem;
   border-bottom: 1px solid var(--border);
   margin-bottom: 1.2rem;
 }
 
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+
 .tab {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
   background: transparent;
   border: none;
-  border-bottom: 2px solid transparent;
   color: var(--text-secondary);
   font-size: 0.9rem;
   font-weight: 600;
@@ -415,15 +482,31 @@ code, pre {
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
+  white-space: nowrap;
 }
 
 .tab:hover {
   color: var(--text-primary);
 }
 
-.tab.active {
+.tab:focus-visible,
+.btn:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+.tab[aria-selected="true"] {
   color: #34d399;
-  border-bottom-color: var(--emerald);
+}
+
+.tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid var(--emerald);
 }
 
 .pill-count {

@@ -19,8 +19,9 @@
 
     <div class="topbar-actions">
       <span id="mode-pill" class="mode-pill mode-demo" aria-live="polite">SAFE DEMO MODE</span>
+      <button type="button" id="btn-autopilot" class="btn btn-accent">Start Autopilot</button>
       <button type="button" id="btn-sweep" class="btn btn-primary">Mine All Markets</button>
-      <button type="button" id="btn-auto-sprint" class="btn btn-accent">Auto-Run Sprint</button>
+      <button type="button" id="btn-auto-sprint" class="btn btn-ghost">Auto-Run Sprint</button>
       <button type="button" id="btn-terms" class="btn btn-ghost">Terms</button>
       <button type="button" id="btn-settings" class="btn btn-ghost">API &amp; Mode</button>
     </div>
@@ -28,6 +29,19 @@
 
   <main class="shell">
     <div id="alert-banner" class="alert-banner" hidden role="status" aria-live="polite"></div>
+
+    <!-- Catalyst-Clock Sniper Autopilot & Upcoming Burst Countdown -->
+    <section class="autopilot-strip" id="autopilot-strip" aria-label="Catalyst-Clock Sniper Autopilot and upcoming burst windows">
+      <div class="autopilot-head">
+        <div class="autopilot-status-line">
+          <span id="autopilot-badge" class="badge badge-amber">AUTOPILOT OFF</span>
+          <strong id="autopilot-summary">Sniper idle — click Start Autopilot for hands-free EV_nats winner selection &amp; Catalyst Burst polling.</strong>
+        </div>
+        <span id="autopilot-next" class="muted" style="font-size:0.78rem">2/5 hourly slots reserved for bursts</span>
+      </div>
+      <div class="catalyst-row" id="catalyst-countdown-list"></div>
+      <div class="scorecard-row" id="adapter-scorecard-list"></div>
+    </section>
 
     <!-- KPI & Qualification Progress Grid -->
     <section class="kpi-grid" aria-label="Competition qualification and reward telemetry">
@@ -61,7 +75,7 @@
       <article class="kpi-card">
         <span class="kpi-label">Tier &amp; Strike Shield</span>
         <div class="kpi-value" id="kpi-tier">STANDARD</div>
-        <p class="kpi-meta">Accept Rate: <strong id="kpi-accept-rate">100%</strong> · Strikes (24h): <strong id="kpi-strikes">0 / 3</strong></p>
+        <p class="kpi-meta">Accept: <strong id="kpi-accept-rate">100%</strong> · Strikes: <strong id="kpi-strikes">0 / 3</strong> · <span id="kpi-yield">Yield: --</span></p>
         <p class="kpi-foot" id="kpi-limits">Hourly left: -- · Daily cap left: --</p>
       </article>
 
@@ -80,14 +94,14 @@
 
     <!-- Main Control Tabs -->
     <nav class="tabs" role="tablist" aria-label="Control Deck views">
-      <button type="button" role="tab" aria-selected="true" class="tab active" data-tab="markets">Markets &amp; Slot Budget</button>
-      <button type="button" role="tab" aria-selected="false" class="tab" data-tab="candidates">Multilingual Evidence Queue <span id="tab-cand-count" class="pill-count">0</span></button>
-      <button type="button" role="tab" aria-selected="false" class="tab" data-tab="submissions">Submitted Ledger <span id="tab-sub-count" class="pill-count">0</span></button>
-      <button type="button" role="tab" aria-selected="false" class="tab" data-tab="feedback">$250 DX Feedback &amp; Telemetry</button>
+      <button type="button" id="tab-markets" role="tab" aria-selected="true" tabindex="0" class="tab active" data-tab="markets">Markets &amp; Slot Budget</button>
+      <button type="button" id="tab-candidates" role="tab" aria-selected="false" tabindex="-1" class="tab" data-tab="candidates">Multilingual Evidence Queue <span id="tab-cand-count" class="pill-count">0</span></button>
+      <button type="button" id="tab-submissions" role="tab" aria-selected="false" tabindex="-1" class="tab" data-tab="submissions">Submitted Ledger <span id="tab-sub-count" class="pill-count">0</span></button>
+      <button type="button" id="tab-feedback" role="tab" aria-selected="false" tabindex="-1" class="tab" data-tab="feedback">$250 DX Feedback &amp; Telemetry</button>
     </nav>
 
     <!-- TAB 1: Markets -->
-    <section id="panel-markets" class="panel" role="tabpanel">
+    <section id="panel-markets" class="panel" role="tabpanel" aria-labelledby="tab-markets">
       <div class="panel-header">
         <div>
           <h2>Competition Markets (20%&ndash;80% Sweet-Spot Targeting)</h2>
@@ -120,7 +134,7 @@
     </section>
 
     <!-- TAB 2: Multilingual Evidence Queue -->
-    <section id="panel-candidates" class="panel" role="tabpanel" hidden>
+    <section id="panel-candidates" class="panel" role="tabpanel" aria-labelledby="tab-candidates" hidden>
       <div class="panel-header">
         <div>
           <h2>Discovered EN / AR / FR / ES Primary Evidence</h2>
@@ -158,7 +172,7 @@
     </section>
 
     <!-- TAB 3: Submitted Ledger -->
-    <section id="panel-submissions" class="panel" role="tabpanel" hidden>
+    <section id="panel-submissions" class="panel" role="tabpanel" aria-labelledby="tab-submissions" hidden>
       <div class="panel-header">
         <div>
           <h2>Submission Ledger &amp; Verdicts</h2>
@@ -188,7 +202,7 @@
     </section>
 
     <!-- TAB 4: $250 DX Feedback & Telemetry -->
-    <section id="panel-feedback" class="panel" role="tabpanel" hidden>
+    <section id="panel-feedback" class="panel" role="tabpanel" aria-labelledby="tab-feedback" hidden>
       <div class="panel-header">
         <div>
           <h2>$250 Developer Feedback Bounty Kit &amp; API Friction Telemetry</h2>
@@ -255,7 +269,10 @@
             </label>
             <div class="form-actions">
               <span class="muted">20 entries/day UTC · 5 winners earn $250 USDC each</span>
-              <button type="submit" class="btn btn-primary">Send Feedback</button>
+              <div class="panel-actions">
+                <button type="button" id="btn-copy-feedback" class="btn btn-ghost">Copy JSON</button>
+                <button type="submit" class="btn btn-primary">Send Feedback</button>
+              </div>
             </div>
           </form>
         </div>

@@ -67,12 +67,14 @@ function extractKeywords(question: string): string {
   const stop = new Set([
     "will", "before", "after", "above", "below", "that", "this", "with", "from",
     "into", "does", "have", "been", "more", "than", "their", "2026", "2027",
+    "show", "least", "higher", "lower", "report", "results", "per", "for", "the",
+    "and", "its", "preliminary", "annual", "rate", "strictly",
   ]);
   const words = question
-    .replace(/[?!.,()"]/g, " ")
+    .replace(/[?!.,()"'’“”≥≤%]/g, " ")
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !stop.has(w.toLowerCase()));
-  return words.slice(0, 6).join(" ");
+    .filter((w) => w.length >= 3 && !stop.has(w.toLowerCase()) && !/^\d+$/.test(w));
+  return words.slice(0, 5).join(" ");
 }
 
 /**
@@ -87,6 +89,17 @@ export function buildMultilingualQueryPlan(market: CompetitionMarket): Multiling
   const languages: SupportedLanguage[] = ["ar", "fr", "es", "en"];
   const prioritySet = new Set(market.priorityLanguages ?? []);
 
+  // Auto-infer native language hints from market question when competition JSON omits priorityLanguages
+  if (/\b(france|french|cnil|plfss|assemblée|macron|barnier|bayrou|swiss|switzerland|canada|quebec|québec)\b/i.test(fullText)) {
+    prioritySet.add("fr");
+  }
+  if (/\b(spain|spanish|vox|madrid|ine|banxico|mexico|méxico|argentina|chile|colombia)\b/i.test(fullText)) {
+    prioritySet.add("es");
+  }
+  if (/\b(uae|saudi|opec|arab|qatar|egypt|dubai|riyadh|mena|gcc)\b/i.test(fullText)) {
+    prioritySet.add("ar");
+  }
+
   // Sort priority languages first so region-native primary records are mined ahead of EN aggregators
   languages.sort((a, b) => {
     const aPri = prioritySet.has(a) ? 0 : 1;
@@ -95,9 +108,9 @@ export function buildMultilingualQueryPlan(market: CompetitionMarket): Multiling
   });
 
   return languages.map((lang) => {
-    const conceptTerms = matchedConcepts.map((c) => c[lang]).slice(0, 2).join(" ");
+    const conceptTerms = matchedConcepts.map((c) => c[lang]).slice(0, 1).join(" ");
     const registry = REGISTRY_CATALOG[lang];
-    const query = conceptTerms ? `${core} ${conceptTerms}` : `${core} ${registry.domains[0]}`;
+    const query = conceptTerms ? `${core} ${conceptTerms.split(" ").slice(0, 3).join(" ")}` : core;
     const rationale =
       lang === "en"
         ? "Cross-check canonical English primary record & baseline forecaster coverage."

@@ -12,6 +12,7 @@ const OFFICIAL_DOMAIN_PATTERNS = [
   /\.gov(\.[a-z]{2})?$/i,
   /\.gouv\.fr$/i,
   /\.gob\.[a-z]{2}$/i,
+  /\.admin\.ch$/i,
   /\.europa\.eu$/i,
   /\.gc\.ca$/i,
   /centralbank\.ae$/i,
@@ -28,6 +29,10 @@ const OFFICIAL_DOMAIN_PATTERNS = [
   /bis\.org$/i,
   /imf\.org$/i,
   /omie\.es$/i,
+  /bfs\.admin\.ch$/i,
+  /un\.org$/i,
+  /who\.int$/i,
+  /oecd\.org$/i,
 ];
 
 const PRIMARY_FILING_PATTERNS = [
@@ -38,6 +43,13 @@ const PRIMARY_FILING_PATTERNS = [
   /eur-lex\.europa\.eu$/i,
   /reuters\.com$/i,
   /bloomberg\.com$/i,
+  /apnews\.com$/i,
+  /afp\.com$/i,
+  /ft\.com$/i,
+  /swissinfo\.ch$/i,
+  /lemonde\.fr$/i,
+  /elpais\.com$/i,
+  /aljazeera\.(net|com)$/i,
   /sec\.gov$/i,
 ];
 
@@ -454,17 +466,23 @@ function getDemoCorpusForMarket(market: CompetitionMarket): DiscoveredSource[] {
   ];
 }
 
-function parseRssItems(xml: string): Array<{ title: string; link: string; pubDate: string; source: string }> {
-  const items: Array<{ title: string; link: string; pubDate: string; source: string }> = [];
+function parseRssItems(
+  xml: string,
+): Array<{ title: string; link: string; pubDate: string; source: string; sourceUrl: string; description: string }> {
+  const items: Array<{ title: string; link: string; pubDate: string; source: string; sourceUrl: string; description: string }> = [];
   const itemMatches = xml.matchAll(/<item>([\s\S]*?)<\/item>/gi);
   for (const match of itemMatches) {
     const block = match[1] ?? "";
     const title = decodeXml((block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ?? "").trim());
     const link = decodeXml((block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] ?? "").trim());
     const pubDate = (block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] ?? "").trim();
-    const source = decodeXml((block.match(/<source[^>]*>([\s\S]*?)<\/source>/i)?.[1] ?? "").trim());
+    const sourceMatch = block.match(/<source([^>]*)>([\s\S]*?)<\/source>/i);
+    const source = decodeXml((sourceMatch?.[2] ?? "").trim());
+    const sourceUrl = decodeXml((sourceMatch?.[1]?.match(/url="([^"]+)"/i)?.[1] ?? "").trim());
+    const rawDesc = decodeXml((block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] ?? "").trim());
+    const description = stripHtmlToExcerpt(rawDesc, 320);
     if (title && link && /^https?:\/\//i.test(link)) {
-      items.push({ title, link, pubDate, source });
+      items.push({ title, link, pubDate, source, sourceUrl, description });
     }
     if (items.length >= 3) break;
   }
@@ -482,14 +500,24 @@ function decodeXml(input: string): string {
 }
 
 function stripHtmlToExcerpt(html: string, maxChars = 420): string {
-  return html
+  const mainMatch = html.match(/<(main|article)[^>]*>([\s\S]*?)<\/\1>/i);
+  const body = mainMatch ? mainMatch[2]! : html;
+  return body
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<(nav|header|footer|aside|noscript)[\s\S]*?<\/\1>/gi, " ")
     .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#x27;|&#39;/gi, "'")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxChars);
 }
+
+const BOILERPLATE_EXCERPT_RE =
+  /javascript\s+(is\s+)?required|enable\s+javascript|javascript\s+gerekli|cookies\s+on\s+|skip\s+to\s+(main\s+)?content|an\s+official\s+website\s+of\s+the\s+united\s+states|aller\s+au\s+contenu/i;
 
 const RSS_LOCALES: Record<SupportedLanguage, { hl: string; gl: string; ceid: string }> = {
   en: { hl: "en-US", gl: "US", ceid: "US:en" },
@@ -519,14 +547,19 @@ async function fetchLiveRssForQuery(
     return items.slice(0, 2).map((item) => {
       let domain = "news.google.com";
       try {
-        domain = new URL(item.link).hostname.replace(/^www\./, "");
+        domain = new URL(item.sourceUrl || item.link).hostname.replace(/^www\./, "");
       } catch {
         // ignore
       }
-      const publishedDate = item.pubDate
-        ? new Date(Date.parse(item.pubDate)).toISOString().slice(0, 10)
+      const parsedPubMs = item.pubDate ? Date.parse(item.pubDate) : Number.NaN;
+      const publishedDate = Number.isFinite(parsedPubMs)
+        ? new Date(parsedPubMs).toISOString().slice(0, 10)
         : nowIso.slice(0, 10);
-      const tier = classifyAuthorityTier(item.source || domain, query.language);
+      const tier = classifyAuthorityTier(domain, query.language);
+      const snippet =
+        item.description && item.description.length > item.title.length + 15
+          ? item.description
+          : item.title;
       return {
         id: stableId("live-rss", `${query.language}-${item.link}`),
         language: query.language,
@@ -538,15 +571,15 @@ async function fetchLiveRssForQuery(
         publishedAt: publishedDate,
         retrievedAt: nowIso,
         authorityTier: tier,
-        excerpt: item.title,
+        excerpt: snippet,
         englishSummary:
           query.language === "en"
-            ? item.title
-            : `[${query.language.toUpperCase()} primary signal from ${item.source || domain}] ${item.title}`,
+            ? snippet
+            : `[${query.language.toUpperCase()} primary signal from ${item.source || domain}] ${snippet}`,
         keyMetricOrFact: `Published ${publishedDate} by ${item.source || domain}: ${item.title}`,
         direction: "neutral",
         estimatedShiftPp: query.language === "en" ? 4.5 : 8.5,
-        judgeFetchRisk: domain.includes("news.google.com") ? "high" : "medium",
+        judgeFetchRisk: item.link.includes("news.google.com") ? "high" : "medium",
         isLiveFetched: true,
       };
     });
@@ -577,7 +610,7 @@ async function fetchDirectPrimaryDataSource(
     if (!res.ok) return null;
     const text = await res.text();
     const excerpt = stripHtmlToExcerpt(text, 380);
-    if (excerpt.length < 40) return null;
+    if (excerpt.length < 60 || BOILERPLATE_EXCERPT_RE.test(excerpt)) return null;
 
     const u = new URL(sourceUrl);
     const domain = u.hostname.replace(/^www\./, "");
@@ -615,6 +648,74 @@ async function fetchDirectPrimaryDataSource(
   }
 }
 
+async function fetchTavilyForQuery(
+  query: MultilingualQuery,
+  apiKey: string,
+  fetchFn: typeof fetch,
+): Promise<DiscoveredSource[]> {
+  if (!apiKey) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetchFn("https://api.tavily.com/search", {
+      method: "POST",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        api_key: apiKey,
+        query: query.query,
+        search_depth: "basic",
+        max_results: 3,
+        include_raw_content: false,
+      }),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      results?: Array<{ title?: string; url?: string; content?: string; published_date?: string }>;
+    };
+    const nowIso = new Date().toISOString();
+    return (data.results ?? [])
+      .filter((r) => r.url && r.title && r.content && r.content.length >= 60)
+      .slice(0, 2)
+      .map((r) => {
+        let domain = "web";
+        try {
+          domain = new URL(r.url!).hostname.replace(/^www\./, "");
+        } catch {
+          // ignore
+        }
+        const parsedMs = r.published_date ? Date.parse(r.published_date) : Number.NaN;
+        const publishedAt = Number.isFinite(parsedMs)
+          ? new Date(parsedMs).toISOString().slice(0, 10)
+          : nowIso.slice(0, 10);
+        const excerpt = String(r.content ?? "").slice(0, 420);
+        return {
+          id: stableId("tavily", `${query.language}-${r.url}`),
+          language: query.language,
+          title: String(r.title),
+          originalTitle: query.language !== "en" ? String(r.title) : undefined,
+          publisher: domain,
+          domain,
+          url: String(r.url),
+          publishedAt,
+          retrievedAt: nowIso,
+          authorityTier: classifyAuthorityTier(domain, query.language),
+          excerpt,
+          englishSummary: excerpt,
+          keyMetricOrFact: `${String(r.title)} (${publishedAt}): ${excerpt.slice(0, 220)}`,
+          direction: "neutral",
+          estimatedShiftPp: query.language === "en" ? 6.5 : 10.5,
+          judgeFetchRisk: "low",
+          isLiveFetched: true,
+        };
+      });
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function discoverMultilingualSources(params: {
   market: CompetitionMarket;
   queries: MultilingualQuery[];
@@ -631,18 +732,18 @@ export async function discoverMultilingualSources(params: {
 
   const results: DiscoveredSource[] = [];
   if (cfg.enableLiveWebFetch) {
-    // 1. Direct primary dataSources from the market card
-    const directPromises = market.dataSources
-      .slice(0, 2)
-      .map((u) => fetchDirectPrimaryDataSource(market, u, fetchFn));
-    // 2. Multilingual RSS feeds across EN, AR, FR, ES in parallel
+    // Mine fresh multilingual articles (NEVER blind-scrape market.dataSources homepages,
+    // which trigger DUPLICATE / NO_INFORMATION / IRRELEVANT verdicts on Delphi!)
     const rssPromises = queries.map((q) => fetchLiveRssForQuery(q, fetchFn));
+    const tavilyPromises = cfg.tavilyApiKey
+      ? queries.slice(0, 2).map((q) => fetchTavilyForQuery(q, cfg.tavilyApiKey, fetchFn))
+      : [];
 
-    const [directs, rssBatches] = await Promise.all([
-      Promise.all(directPromises),
+    const [rssBatches, tavilyBatches] = await Promise.all([
       Promise.all(rssPromises),
+      Promise.all(tavilyPromises),
     ]);
-    for (const d of directs) if (d) results.push(d);
+    for (const batch of tavilyBatches) results.push(...batch);
     for (const batch of rssBatches) results.push(...batch);
   }
 

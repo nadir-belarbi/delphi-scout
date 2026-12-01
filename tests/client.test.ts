@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { ConfigStore } from "../src/config.js";
-import { DelphiApiError, DelphiScoutClient } from "../src/delphi/client.js";
+import { DelphiApiError, DelphiScoutClient, normalizeCompetitionMarket } from "../src/delphi/client.js";
 import { FrictionLogger } from "../src/telemetry/frictionLogger.js";
 
 const tmpDirs: string[] = [];
@@ -227,5 +227,64 @@ describe("DelphiScoutClient — Live OpenAPI 3.1.0 Contract & Telemetry", () => 
 
     const summary = friction.summarize();
     assert.equal(summary.schemaDriftCount, 2);
+  });
+
+  it("preserves OpenAPI 3.1.0 standing on GET /v1/limits, handles invalid closeAt safely, and enforces 409 not_retryable in simulator", async () => {
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          submitsPerHour: 12,
+          submissionsPerMarket: 3,
+          submitsLeftThisHour: 11,
+          hourEndsAt: "2026-11-28T22:00:00Z",
+          dailyCapLeft: "50000000",
+          dailyCapResetAt: null,
+          standing: {
+            tier: "trusted",
+            submissionsPerMarket: 5,
+            restrictedReasons: [],
+            yield: { judgedPairs: 12, windowPairs: 20, minPairs: 5, value: 0.19, floor: 0.02 },
+            reputation: { settledPairs: 6, minSettled: 5, value: 0.12, floor: -0.05 },
+            strikes: { inWindow: 0, windowSeconds: 86400, blockAt: 3 },
+          },
+          requestId: "44444444-4444-4444-8444-444444444444",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const config = new ConfigStore({
+      DELPHI_SCOUT_MODE: "live",
+      DELPHI_API_ACCESS_KEY: "dlph_key",
+    });
+    const friction = new FrictionLogger(makeTempLogPath("friction5.jsonl"));
+    const client = new DelphiScoutClient(config, friction, { fetch: mockFetch });
+
+    const lim = await client.getLimits();
+    assert.equal(lim.data.submitsPerHour, 12);
+    assert.equal(lim.data.submissionsPerMarket, 3);
+    assert.equal(lim.data.standing?.tier, "trusted");
+    assert.equal(lim.data.standing?.strikes.blockAt, 3);
+
+    // Invalid closeAt must not throw RangeError
+    const normalized = normalizeCompetitionMarket({
+      address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      question: "Invalid date safety test?",
+      closeAt: "not-a-valid-date",
+    });
+    assert.ok(normalized);
+    assert.ok(Number.isFinite(Date.parse(normalized.evidenceCutoffAt)));
+
+    // Demo simulator returns 409 not_retryable for judged submission
+    const demoConfig = new ConfigStore({ DELPHI_SCOUT_MODE: "demo" });
+    const demoClient = new DelphiScoutClient(demoConfig, friction);
+    await assert.rejects(
+      () => demoClient.retrySubmission("demo-sub-seed-fr-001"),
+      (err: unknown) => {
+        assert.ok(err instanceof DelphiApiError);
+        assert.equal(err.status, 409);
+        assert.equal(err.code, "not_retryable");
+        return true;
+      },
+    );
   });
 });

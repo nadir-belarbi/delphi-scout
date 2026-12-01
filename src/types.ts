@@ -40,10 +40,48 @@ export type EvidenceErrorCode =
   | "terms_not_accepted"
   | "not_found"
   | "market_not_found"
+  | "not_retryable"
   | "idempotency_conflict"
   | "rate_limited"
   | "cap_reached"
   | "server_error";
+
+export type AccountStandingTier =
+  | "blocked"
+  | "restricted"
+  | "standard"
+  | "trusted"
+  | "expert"
+  | "oracle";
+
+export type RestrictedReason =
+  | "low_yield"
+  | "negative_reputation"
+  | "thresholds_changed";
+
+export interface AccountStanding {
+  tier: AccountStandingTier;
+  submissionsPerMarket: number;
+  restrictedReasons: RestrictedReason[];
+  yield: {
+    judgedPairs: number;
+    windowPairs: number;
+    minPairs: number;
+    value: number;
+    floor: number;
+  };
+  reputation: {
+    settledPairs: number;
+    minSettled: number;
+    value: number;
+    floor: number;
+  };
+  strikes: {
+    inWindow: number;
+    windowSeconds: number;
+    blockAt: number;
+  };
+}
 
 export type RateLimitName =
   | "call_rate"
@@ -93,18 +131,23 @@ export interface EntryState {
   rateLimit: {
     resetAt: string;
   };
+  standing?: AccountStanding;
   requestId?: string;
 }
 
 /**
- * Matches OpenAPI 3.1.0 `/v1/limits` (note: SDK 2.4.0 mistypes dailyCapLeft as number
- * and omits `| null` on dailyCapResetAt — we accept both defensively and log schema drift).
+ * Matches OpenAPI 3.1.0 `/v1/limits` (note: SDK 2.4.0 mistypes dailyCapLeft as number,
+ * omits `| null` on dailyCapResetAt, and omits submitsPerHour, submissionsPerMarket & standing
+ * — we accept both defensively and log schema drift).
  */
 export interface EvidenceLimits {
+  submitsPerHour?: number;
+  submissionsPerMarket?: number;
   submitsLeftThisHour: number;
   hourEndsAt: string;
   dailyCapLeft: string;
   dailyCapResetAt: string | null;
+  standing?: AccountStanding;
   requestId?: string;
 }
 
@@ -149,6 +192,7 @@ export interface Submission {
   files: SubmissionFileMeta[];
   status: SubmissionStatus;
   code?: string;
+  message?: string;
   canRetry?: boolean;
   retryAt?: string;
   judgingEstimateSeconds?: number;
@@ -293,6 +337,59 @@ export interface EvidenceCandidate {
   marketQuestion: string;
   language: SupportedLanguage;
   direction: EvidenceDirection;
+  adapterId?: string;
+  auditorDecision?: "PASS" | "REVIEW" | "BLOCK";
+  auditorReasons?: string[];
+  shadowJudge?: {
+    configured: boolean;
+    decision: string;
+    estimatedShiftPp: number;
+    noveltyScore: number;
+    rationale: string;
+    dualAiUnanimous?: boolean;
+  };
+  crowding?: {
+    decision: "PASS" | "REVIEW" | "BLOCK";
+    selfCrowdScore: number;
+    externalCrowdRisk: number;
+    selfSubmissions6h: number;
+    uniqueSelfDomains: number;
+    sameUrlWithin12h: boolean;
+    potDepleted: boolean;
+    reasons: string[];
+  };
+  oddsVelocity?: {
+    deltaProb60mPp: number;
+    deltaProb6hPp: number;
+    has60mHistory: boolean;
+    potDrop6hUsdc: number;
+    pricedInTriggered: boolean;
+    residualGapPp: number;
+    decision: "PASS" | "REVIEW";
+    reason: string;
+  };
+  resolutionAudit?: {
+    passed: boolean;
+    sourceAuthority: string | null;
+    metric: string | null;
+    targetDate: string | null;
+    timezone: string;
+    roundingRule: string;
+    ambiguousFields: string[];
+    traps: string[];
+  };
+  staleSource?: {
+    passed: boolean;
+    decision: "PASS" | "REVIEW" | "BLOCK";
+    sourceDate: string;
+    ageHours: number;
+    zeroDeltaBlocked: boolean;
+    priorYearBlocked: boolean;
+    reasons: string[];
+  };
+  derivedDeltaPp?: number;
+  expectedNats?: number;
+  priorityScore?: number;
   source: DiscoveredSource;
   composedNote: string;
   links: string[];
@@ -369,8 +466,10 @@ export interface QualificationProgress {
   acceptedCount: number;
   rejectedOrDuplicateCount: number;
   manipulationStrikes24h: number;
+  strikesBlockAt: number;
   acceptanceRatePercent: number;
-  tierStatus: "standard" | "watch" | "restricted";
+  tierStatus: "standard" | "watch" | "restricted" | "blocked" | "trusted" | "expert" | "oracle";
+  standing?: AccountStanding | null;
   totalJudgmentUsdc: number;
   heldJudgmentUsdc: number;
   paidJudgmentUsdc: number;

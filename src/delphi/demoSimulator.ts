@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type {
+  AccountStanding,
   CompetitionMarket,
   EntryState,
   EvidenceLimits,
@@ -174,6 +175,41 @@ export class DemoDelphiSimulator {
   private dailyCapBaseUnits = 50_000_000; // 50 USDC.e
   private dailyRewardUsedBaseUnits = 0;
   private potRemainingByMarket = new Map<string, number>();
+  private strikeTimestampsMs: number[] = [];
+
+  private buildStanding(nowMs = Date.now()): AccountStanding {
+    const windowSeconds = 86_400;
+    const blockAt = 3;
+    const inWindow = this.strikeTimestampsMs.filter(
+      (t) => nowMs - t <= windowSeconds * 1000,
+    ).length;
+    const judgedPairs = this.submissions.filter((s) => s.status === "judged").length;
+    const tier: AccountStanding["tier"] = inWindow >= blockAt ? "blocked" : "standard";
+    const submissionsPerMarket = tier === "blocked" ? 0 : 3;
+    return {
+      tier,
+      submissionsPerMarket,
+      restrictedReasons: [],
+      yield: {
+        judgedPairs,
+        windowPairs: 20,
+        minPairs: 5,
+        value: judgedPairs > 0 ? 0.14 : 0,
+        floor: 0.02,
+      },
+      reputation: {
+        settledPairs: 0,
+        minSettled: 5,
+        value: 0,
+        floor: -0.05,
+      },
+      strikes: {
+        inWindow,
+        windowSeconds,
+        blockAt,
+      },
+    };
+  }
 
   constructor(options?: { preAcceptTerms?: boolean; seedInitialSubmissions?: boolean }) {
     this.markets = buildDemoMarkets();
@@ -246,6 +282,7 @@ export class DemoDelphiSimulator {
     this.idempotencyMap.clear();
     this.submitsUsedThisHour = 0;
     this.dailyRewardUsedBaseUnits = 0;
+    this.strikeTimestampsMs = [];
     for (const m of this.markets) {
       this.potRemainingByMarket.set(m.address.toLowerCase(), Math.round(m.judgmentPotUsdc * 1_000_000));
     }
@@ -314,8 +351,11 @@ export class DemoDelphiSimulator {
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours() + 1, 0, 0),
     );
     const meta = this.makeMeta();
+    const standing = this.buildStanding();
     return {
       data: {
+        submitsPerHour: this.hourlyQuota,
+        submissionsPerMarket: standing.submissionsPerMarket,
         submitsLeftThisHour: Math.max(0, this.hourlyQuota - this.submitsUsedThisHour),
         hourEndsAt: hourEnd.toISOString(),
         dailyCapLeft: String(Math.max(0, this.dailyCapBaseUnits - this.dailyRewardUsedBaseUnits)),
@@ -323,6 +363,7 @@ export class DemoDelphiSimulator {
           this.dailyRewardUsedBaseUnits > 0
             ? new Date(Date.now() + 22 * 3600_000).toISOString()
             : null,
+        standing,
         requestId: meta.requestId,
       },
       meta,
@@ -335,18 +376,20 @@ export class DemoDelphiSimulator {
     );
     const meta = this.makeMeta();
     const hourEnd = this.getLimits().data.hourEndsAt;
+    const standing = this.buildStanding();
 
     if (!this.termsAcceptedAt) {
       return {
         data: {
           canSubmit: false,
           reason: "terms_not_accepted",
-          remainingOnMarket: 3,
+          remainingOnMarket: standing.submissionsPerMarket,
           judgementPotRemainingBaseUnits: String(
             this.potRemainingByMarket.get(marketAddress.toLowerCase()) ?? 20_000_000,
           ),
-          restricted: false,
+          restricted: standing.tier === "restricted",
           rateLimit: { resetAt: hourEnd },
+          standing,
           requestId: meta.requestId,
         },
         meta,
@@ -367,8 +410,24 @@ export class DemoDelphiSimulator {
     const usedOnMarket = this.submissions.filter((s) =>
       s.markets.some((sm) => sm.marketAddress.toLowerCase() === market.address.toLowerCase()),
     ).length;
-    const remainingOnMarket = Math.max(0, 3 - usedOnMarket);
+    const remainingOnMarket = Math.max(0, standing.submissionsPerMarket - usedOnMarket);
     const potLeft = this.potRemainingByMarket.get(market.address.toLowerCase()) ?? 0;
+
+    if (standing.tier === "blocked") {
+      return {
+        data: {
+          canSubmit: false,
+          reason: "blocked",
+          remainingOnMarket: 0,
+          judgementPotRemainingBaseUnits: String(potLeft),
+          restricted: false,
+          rateLimit: { resetAt: hourEnd },
+          standing,
+          requestId: meta.requestId,
+        },
+        meta,
+      };
+    }
 
     if (Date.parse(market.evidenceCutoffAt) <= Date.now()) {
       return {
@@ -377,8 +436,9 @@ export class DemoDelphiSimulator {
           reason: "closed",
           remainingOnMarket,
           judgementPotRemainingBaseUnits: String(potLeft),
-          restricted: false,
+          restricted: standing.tier === "restricted",
           rateLimit: { resetAt: hourEnd },
+          standing,
           requestId: meta.requestId,
         },
         meta,
@@ -392,8 +452,9 @@ export class DemoDelphiSimulator {
           reason: "cap_reached",
           remainingOnMarket: 0,
           judgementPotRemainingBaseUnits: String(potLeft),
-          restricted: false,
+          restricted: standing.tier === "restricted",
           rateLimit: { resetAt: hourEnd },
+          standing,
           requestId: meta.requestId,
         },
         meta,
@@ -407,8 +468,9 @@ export class DemoDelphiSimulator {
           reason: "rate_limited",
           remainingOnMarket,
           judgementPotRemainingBaseUnits: String(potLeft),
-          restricted: false,
+          restricted: standing.tier === "restricted",
           rateLimit: { resetAt: hourEnd },
+          standing,
           requestId: meta.requestId,
         },
         meta,
@@ -420,8 +482,9 @@ export class DemoDelphiSimulator {
         canSubmit: true,
         remainingOnMarket,
         judgementPotRemainingBaseUnits: String(potLeft),
-        restricted: false,
+        restricted: standing.tier === "restricted",
         rateLimit: { resetAt: hourEnd },
+        standing,
         requestId: meta.requestId,
       },
       meta,
@@ -598,6 +661,7 @@ export class DemoDelphiSimulator {
 
     let submission: Submission;
     if (isManipulation) {
+      this.strikeTimestampsMs.push(Date.now());
       submission = {
         id,
         createdAt: nowIso,
@@ -753,6 +817,16 @@ export class DemoDelphiSimulator {
     const found = this.submissions.find((s) => s.id === id);
     if (!found) {
       throw new DemoApiError(404, "not_found", `Submission ${id} not found.`, false, null, null);
+    }
+    if (found.status !== "failed") {
+      throw new DemoApiError(
+        409,
+        "not_retryable",
+        `Submission ${id} is in status "${found.status}" and cannot be retried.`,
+        false,
+        null,
+        null,
+      );
     }
     const meta = this.makeMeta({ status: 202, location: `/v1/submissions/${id}` });
     return { data: { id, requestId: meta.requestId }, meta };

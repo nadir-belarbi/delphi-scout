@@ -1,3 +1,4 @@
+import { CatalystClockAutopilot } from "./autopilot/catalystClock.js";
 import { ConfigStore } from "./config.js";
 import { DelphiApiError, DelphiScoutClient } from "./delphi/client.js";
 import { EvidenceMiningPipeline } from "./mining/pipeline.js";
@@ -85,6 +86,115 @@ async function main(): Promise<void> {
       } else {
         print(await pipeline.runScoutSweep({ autoSubmit, maxPerMarket: Number(arg("max") ?? 2) }));
       }
+      return;
+    }
+
+    case "dry-run": {
+      const report = await pipeline.runDryRunReport();
+      console.log(
+        `\nDRY-RUN REPORT (ZERO live submissions) — Open markets: ${report.totalOpenMarkets} | Adapter matched: ${report.adapterMatchedMarkets} | Would submit: ${report.wouldSubmitCount}\n`,
+      );
+      const matchedOnly = has("all") ? report.rows : report.rows.filter((r) => r.adapterId !== "NONE");
+      console.table(
+        matchedOnly.map((r) => ({
+          Market: r.question.slice(0, 48),
+          YES: `${r.yesPct}%`,
+          Adapter: r.adapterId,
+          Dir: r.direction,
+          Conf: r.confidence,
+          "Est Δ": `${r.estimatedShiftPp}pp`,
+          Audit: r.auditDecision,
+          Gate: `${r.gatekeeperVerdict}(${r.gatekeeperScore})`,
+          CSV: r.hasCsv ? "Y" : "N",
+          Submit: r.wouldSubmit ? "YES" : "NO",
+          Reason: r.reason.slice(0, 52),
+        })),
+      );
+      if (has("json")) print(report);
+      return;
+    }
+
+    case "outcome-report": {
+      await pipeline.syncRecentVerdicts();
+      print({
+        adapters: pipeline.adapterRegistry.listAdapters(),
+        outcomes: pipeline.outcomeLoop.summarize(),
+        scorecard: pipeline.adapterScorecard.summarize(),
+      });
+      return;
+    }
+
+    case "autopilot": {
+      const isDry = has("dry");
+      const interval = Number(arg("interval") ?? 15);
+      const maxPerCycle = Number(arg("max-per-cycle") ?? 2);
+      const autopilot = new CatalystClockAutopilot(config, client, pipeline, {
+        onCycleLog: (summary) => {
+          console.log(
+            `[${summary.finishedAt}] Cycle #${summary.cycleNumber} (${summary.mode.toUpperCase()}) -> ${summary.outcome}: ${summary.message}`,
+          );
+          if (summary.picks.length > 0) {
+            console.table(
+              summary.picks.map((p) => ({
+                Adapter: p.adapterId,
+                Dir: p.direction,
+                "Model/Mkt": `${p.modelProbPct}%/${p.marketProbPct}%`,
+                "ExpNats": p.expectedNats,
+                Priority: p.priorityScore,
+                Gate: `${p.gatekeeperVerdict}(${p.gatekeeperScore})`,
+                SelfCrowd: p.selfCrowdScore,
+                ExtRisk: p.externalCrowdRisk,
+                AutoSub: p.wouldSubmit ? "YES" : "NO",
+                Market: p.marketQuestion.slice(0, 38),
+                Reason: p.reason.slice(0, 44),
+              })),
+            );
+          }
+        },
+      });
+
+      const upcoming = autopilot.getUpcomingCatalysts().slice(0, 5);
+      console.log("\n=== CATALYST-CLOCK SNIPER AUTOPILOT ===");
+      console.log(`Mode: ${cfg.mode.toUpperCase()} | Dry-Run: ${isDry ? "YES (0 submissions)" : "NO (LIVE AUTO-SUBMIT)"}`);
+      console.log("Next 5 UTC Catalyst Burst Windows:");
+      for (const u of upcoming) {
+        console.log(
+          `  - ${u.triggerAtUtc.slice(0, 16)}Z [${u.inBurstNow ? "BURST ACTIVE NOW" : `in ${Math.round(u.minutesUntilTrigger)}m`}] ${u.label} (${u.adapterIds.join(", ")})`,
+        );
+      }
+      console.log("");
+
+      if (isDry) {
+        const summary = await autopilot.runCycle({ dryRun: true });
+        if (summary.picks.length > 0) {
+          console.log("\n--- Top Candidate CSV Previews ---");
+          for (const p of summary.picks.slice(0, 3)) {
+            const cand = pipeline.getCandidate(p.candidateId);
+            const csv = cand?.attachments.find((a) => a.contentType === "text/csv");
+            console.log(`\n[${p.adapterId}] ${p.marketQuestion}`);
+            console.log(`  expectedNats=${p.expectedNats} | priorityScore=${p.priorityScore} | Gate=${p.gatekeeperScore} (${cand?.gatekeeper.verdict}) | 60m Δ=${p.deltaProb60mPp}pp | selfCrowd=${p.selfCrowdScore} | extRisk=${p.externalCrowdRisk} | AutoSub=${p.wouldSubmit ? "YES" : "NO"}`);
+            if (csv && typeof csv.content === "string") {
+              console.log(csv.content.split(/\r?\n/).slice(0, 5).map((l) => `    ${l}`).join("\n"));
+            }
+          }
+        }
+        return;
+      }
+
+      console.log(`Starting persistent daemon (background: ${interval}m | burst: 10s | max/cycle: ${maxPerCycle} | reserve: 2/5 hourly slots for bursts). Press Ctrl+C to stop.\n`);
+      autopilot.start({
+        backgroundIntervalMinutes: interval,
+        maxSubmitPerCycle: maxPerCycle,
+        runImmediately: true,
+        keepAlive: true,
+      });
+      await new Promise<void>((resolve) => {
+        process.on("SIGINT", () => {
+          console.log("\nStopping Autopilot cleanly...");
+          autopilot.stop();
+          resolve();
+        });
+      });
       return;
     }
 

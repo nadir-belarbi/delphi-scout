@@ -1,4 +1,5 @@
 import type {
+  AccountStanding,
   CompetitionMarket,
   EvidenceDirection,
   EvidenceLogEntry,
@@ -32,9 +33,17 @@ export function computeQualificationProgress(params: {
   markets: CompetitionMarket[];
   logEntries?: EvidenceLogEntry[];
   restricted?: boolean;
+  standing?: AccountStanding | null;
   nowMs?: number;
 }): QualificationProgress {
-  const { submissions, markets, logEntries = [], restricted = false, nowMs = Date.now() } = params;
+  const {
+    submissions,
+    markets,
+    logEntries = [],
+    restricted = false,
+    standing = null,
+    nowMs = Date.now(),
+  } = params;
 
   const marketByAddr = new Map<string, CompetitionMarket>();
   for (const m of markets) {
@@ -48,7 +57,11 @@ export function computeQualificationProgress(params: {
     }
   }
 
-  const maxSlots = restricted ? RESTRICTED_MAX_SLOTS : STANDARD_MAX_SLOTS;
+  const maxSlots = standing
+    ? standing.submissionsPerMarket
+    : restricted
+      ? RESTRICTED_MAX_SLOTS
+      : STANDARD_MAX_SLOTS;
   const perMarketMap = new Map<string, MarketSlotSummary>();
 
   const ensureMarket = (addr: string): MarketSlotSummary => {
@@ -167,11 +180,18 @@ export function computeQualificationProgress(params: {
       : Math.round((acceptedCount / totalJudgedOrRejected) * 100);
 
   let tierStatus: QualificationProgress["tierStatus"] = "standard";
-  if (restricted || (totalJudgedOrRejected >= 4 && acceptanceRatePercent < 40)) {
+  if (standing) {
+    tierStatus = standing.tier;
+  } else if (restricted || (totalJudgedOrRejected >= 4 && acceptanceRatePercent < 40)) {
     tierStatus = "restricted";
   } else if (totalJudgedOrRejected >= 3 && acceptanceRatePercent < 65) {
     tierStatus = "watch";
   }
+
+  const effectiveStrikes = standing
+    ? Math.max(manipulationStrikes24h, standing.strikes.inWindow)
+    : manipulationStrikes24h;
+  const strikesBlockAt = standing?.strikes.blockAt ?? 3;
 
   const distinctMarketsCount = qualifiedMarketSet.size;
   const isQualified =
@@ -192,9 +212,11 @@ export function computeQualificationProgress(params: {
     totalSubmissions: submissions.length,
     acceptedCount,
     rejectedOrDuplicateCount,
-    manipulationStrikes24h,
+    manipulationStrikes24h: effectiveStrikes,
+    strikesBlockAt,
     acceptanceRatePercent,
     tierStatus,
+    standing,
     totalJudgmentUsdc: Number(totalJudgmentUsdc.toFixed(4)),
     heldJudgmentUsdc: Number(heldJudgmentUsdc.toFixed(4)),
     paidJudgmentUsdc: Number(paidJudgmentUsdc.toFixed(4)),

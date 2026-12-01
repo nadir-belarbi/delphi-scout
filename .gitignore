@@ -1,9 +1,10 @@
 # Secrets & local environment — NEVER commit API keys or wallets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.key
 *.pem
+*.bak
 
 # Dependencies & build output
 node_modules/
@@ -14,6 +15,7 @@ dist/
 logs/*.jsonl
 logs/*.json
 logs/*.log
+logs/KILL_SWITCH
 !logs/.gitkeep
 data/
 tmp/

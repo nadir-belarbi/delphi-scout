@@ -213,10 +213,11 @@ export class FrictionLogger {
 
     lines.push(
       "",
-      "Verified SDK v2.4.0 vs OpenAPI 3.1.0 discrepancies encountered during integration:",
-      "1. GET /v1/limits schema mismatch: OpenAPI 3.1.0 defines `dailyCapLeft` as string (USDC.e base units) and `dailyCapResetAt` as string | null, whereas @gensyn-ai/gensyn-delphi-sdk@2.4.0 EvidenceLimits types them as `number` and non-nullable `string`.",
-      "2. EvidenceClient.submitEvidence unconditionally executes `form.append('note', p.note)`. If an agent submits only links/files with empty note, sending an empty note field risks consuming 1 of the 3 total item slots.",
-      "3. SubmitEvidenceParams.files JSDoc states 'Up to 3 files' without warning that the 2026-11-23 rule limits total items (note + links[] + files) to 3.",
+      "Verified SDK v2.4.0 vs live OpenAPI 3.1.0 (https://delphi.fyi/v1/openapi.json, contract 1.0.0) discrepancies:",
+      "1. GET /v1/limits (dist/client/evidence.d.ts:49-54): OpenAPI defines dailyCapLeft as string and dailyCapResetAt as string | null, plus required fields submitsPerHour, submissionsPerMarket, and standing. SDK v2.4.0 types dailyCapLeft: number, dailyCapResetAt: string, and omits standing/submitsPerHour/submissionsPerMarket.",
+      "2. GET /v1/markets/{market}/entry-state (dist/client/evidence.d.ts:38-48): OpenAPI requires standing (tier, submissionsPerMarket, restrictedReasons, yield, reputation, strikes.{inWindow,windowSeconds,blockAt}), which SDK v2.4.0 omits completely.",
+      "3. POST /v1/submissions/{id}/retry (dist/client/evidence.d.ts:156): SDK types return value as Promise<EvidenceResult<Submission>>, whereas OpenAPI 202 returns only { id, requestId } (additionalProperties: false) and 409 uses error code 'not_retryable' (missing from EvidenceErrorCode).",
+      "4. EvidenceClient.submitEvidence (dist/client/evidence.js:49): Unconditionally runs form.append('note', p.note), risking 1 of 3 total item slots when note is empty; files JSDoc still says 'Up to 3 files' without noting the combined <=3 item cap.",
     );
 
     if (summary.recentFriction.length > 0) {

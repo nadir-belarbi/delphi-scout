@@ -35,6 +35,11 @@ if exist ".env" (
   )
 )
 
+echo [LAUNCH] Clearing any previous instance on port %PORT%...
+for /f "tokens=5" %%P in ('netstat -ano ^| findstr ":%PORT% " ^| findstr "LISTENING"') do (
+  taskkill /PID %%P /F >nul 2>&1
+)
+
 echo [LAUNCH] Starting Control Deck at http://127.0.0.1:%PORT%
 echo          Opening dashboard in your default browser...
 echo          Press Ctrl+C in this window to stop the server.

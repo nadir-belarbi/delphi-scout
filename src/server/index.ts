@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import http, { type Server } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { CatalystClockAutopilot } from "../autopilot/catalystClock.js";
 import { ConfigStore, PROJECT_ROOT } from "../config.js";
 import { DelphiScoutClient } from "../delphi/client.js";
 import { EvidenceMiningPipeline } from "../mining/pipeline.js";
@@ -38,7 +39,8 @@ export function createControlDeckServer(options?: {
   const evidenceLog = new EvidenceLogStore(cfg.evidenceLogPath);
   const client = new DelphiScoutClient(config, friction, { fetch: options?.fetch });
   const pipeline = new EvidenceMiningPipeline(config, client, evidenceLog);
-  const ctx: ApiContext = { config, client, pipeline, friction, evidenceLog };
+  const autopilot = new CatalystClockAutopilot(config, client, pipeline);
+  const ctx: ApiContext = { config, client, pipeline, autopilot, friction, evidenceLog };
 
   const server = http.createServer(async (req, res) => {
     const hostHeader = req.headers.host ?? `${cfg.host}:${cfg.port}`;
@@ -99,6 +101,7 @@ export async function startControlDeckServer(options?: {
     url,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        ctx.autopilot.stop();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

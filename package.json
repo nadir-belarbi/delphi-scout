@@ -8,9 +8,12 @@
     "dev": "tsx src/server/index.ts",
     "start": "node dist/server/index.js",
     "scout": "tsx src/cli.ts",
+    "autopilot:dry": "tsx src/cli.ts autopilot --dry --live",
+    "autopilot:live": "tsx src/cli.ts autopilot --live",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "verify": "npm run typecheck && npm test && npm run build"
   },
   "keywords": [
     "gensyn",

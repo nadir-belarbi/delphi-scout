@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { ConfigStore } from "../config.js";
+import { resolveProjectPath, type ConfigStore } from "../config.js";
 import type { FrictionLogger } from "../telemetry/frictionLogger.js";
+import { SdkFindingsLogger, type SdkFindingInput } from "../telemetry/sdkFindingsLogger.js";
 import type {
   CompetitionMarket,
   EntryState,
@@ -79,12 +80,14 @@ export function normalizeCompetitionMarket(raw: Record<string, unknown>): Compet
           ? raw.settlesAt
           : null;
 
-  const evidenceCutoffAt =
-    typeof raw.evidenceCutoffAt === "string"
-      ? raw.evidenceCutoffAt
-      : closeAt
-        ? new Date(Date.parse(closeAt) - 24 * 3600_000).toISOString()
-        : new Date(Date.now() + 72 * 3600_000).toISOString();
+  const closeMs = closeAt ? Date.parse(closeAt) : Number.NaN;
+  const rawCutoffMs =
+    typeof raw.evidenceCutoffAt === "string" ? Date.parse(raw.evidenceCutoffAt) : Number.NaN;
+  const evidenceCutoffAt = Number.isFinite(rawCutoffMs)
+    ? String(raw.evidenceCutoffAt)
+    : Number.isFinite(closeMs)
+      ? new Date(closeMs - 24 * 3600_000).toISOString()
+      : new Date(Date.now() + 72 * 3600_000).toISOString();
 
   const dataSourcesRaw = raw.dataSources;
   const dataSources: string[] = Array.isArray(dataSourcesRaw)
@@ -134,6 +137,7 @@ export function normalizeCompetitionMarket(raw: Record<string, unknown>): Compet
 export class DelphiScoutClient {
   public readonly simulator: DemoDelphiSimulator;
   private readonly fetchFn: typeof fetch;
+  private readonly sdkFindings: SdkFindingsLogger | null;
 
   constructor(
     private readonly config: ConfigStore,
@@ -141,10 +145,22 @@ export class DelphiScoutClient {
     options?: {
       fetch?: typeof fetch;
       simulator?: DemoDelphiSimulator;
+      sdkFindings?: SdkFindingsLogger;
     },
   ) {
     this.fetchFn = options?.fetch ?? ((...a) => fetch(...a));
     this.simulator = options?.simulator ?? new DemoDelphiSimulator();
+    this.sdkFindings =
+      options?.sdkFindings ??
+      (options?.fetch
+        ? null
+        : new SdkFindingsLogger(
+            resolveProjectPath(process.env.DELPHI_SDK_FINDINGS_LOG || "logs/sdk-findings.jsonl"),
+          ));
+  }
+
+  private recordSdkFinding(input: SdkFindingInput): void {
+    this.sdkFindings?.log(input);
   }
 
   private isDemo(): boolean {
@@ -168,6 +184,7 @@ export class DelphiScoutClient {
       headers?: Record<string, string>;
       query?: Record<string, string | number | undefined>;
       schemaCheck?: (data: unknown) => string | undefined;
+      marketId?: string;
     },
   ): Promise<EvidenceResult<T>> {
     const cfg = this.config.getInternal();
@@ -188,16 +205,32 @@ export class DelphiScoutClient {
     }
 
     const started = Date.now();
-    const res = await this.fetchFn(url.toString(), {
-      method,
-      body: opts?.body,
-      headers: {
-        Authorization: `Bearer ${cfg.apiKey}`,
-        Accept: "application/json",
-        ...this.buildAgentHeaders(),
-        ...opts?.headers,
-      },
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(url.toString(), {
+        method,
+        body: opts?.body,
+        signal: AbortSignal.timeout(20_000),
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          Accept: "application/json",
+          ...this.buildAgentHeaders(),
+          ...opts?.headers,
+        },
+      });
+    } catch (err) {
+      this.recordSdkFinding({
+        marketId: opts?.marketId ?? null,
+        endpoint: path,
+        httpStatus: 0,
+        requestId: null,
+        latencyMs: Date.now() - started,
+        rateLimitError: null,
+        schemaError: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
     const latencyMs = Date.now() - started;
 
     const h = res.headers;
@@ -264,6 +297,23 @@ export class DelphiScoutClient {
         warnings: meta.warnings,
       });
 
+      const rateLimitError =
+        res.status === 429 || rlRemaining === 0
+          ? `${res.status} ${code}${retryAfterSeconds !== null ? ` (retryAfter=${retryAfterSeconds}s)` : ""}`
+          : null;
+      const schemaError =
+        rawText.trim().length > 0 && !json ? "non_json_error_response" : null;
+      this.recordSdkFinding({
+        marketId: opts?.marketId ?? null,
+        endpoint: path,
+        httpStatus: res.status,
+        requestId: requestId ?? null,
+        latencyMs,
+        rateLimitError,
+        schemaError,
+        error: `${code}: ${message}`,
+      });
+
       throw new DelphiApiError(
         res.status,
         code,
@@ -292,6 +342,19 @@ export class DelphiScoutClient {
       rateLimitReset: rlReset,
       warnings: meta.warnings,
       schemaEdgeCase,
+    });
+
+    this.recordSdkFinding({
+      marketId: opts?.marketId ?? null,
+      endpoint: path,
+      httpStatus: res.status,
+      requestId: meta.requestId ?? null,
+      latencyMs,
+      rateLimitError:
+        rlRemaining !== undefined && rlRemaining === 0 ? "RateLimit-Remaining=0" : null,
+      schemaError:
+        schemaEdgeCase ?? (rawText.trim().length > 0 && !json ? "non_json_ok_response" : null),
+      error: null,
     });
 
     return { data: json as T, meta };
@@ -372,6 +435,7 @@ export class DelphiScoutClient {
     const url = `${cfg.competitionSiteUrl}/markets.json`;
     const res = await this.fetchFn(url, {
       method: "GET",
+      signal: AbortSignal.timeout(15_000),
       headers: { Accept: "application/json", ...this.buildAgentHeaders() },
     });
     const latencyMs = Date.now() - started;
@@ -385,6 +449,16 @@ export class DelphiScoutClient {
         latencyMs,
         errorCode: "markets_fetch_failed",
         errorMessage: `GET ${url} returned HTTP ${res.status}`,
+      });
+      this.recordSdkFinding({
+        marketId: null,
+        endpoint: "/markets.json",
+        httpStatus: res.status,
+        requestId: res.headers.get("X-Request-Id"),
+        latencyMs,
+        rateLimitError: res.status === 429 ? "429 rate_limited" : null,
+        schemaError: null,
+        error: `GET ${url} returned HTTP ${res.status}`,
       });
       throw new DelphiApiError(
         res.status,
@@ -415,6 +489,16 @@ export class DelphiScoutClient {
       status: res.status,
       latencyMs,
       schemaEdgeCase,
+    });
+    this.recordSdkFinding({
+      marketId: null,
+      endpoint: "/markets.json",
+      httpStatus: res.status,
+      requestId: res.headers.get("X-Request-Id"),
+      latencyMs,
+      rateLimitError: null,
+      schemaError: schemaEdgeCase ?? null,
+      error: null,
     });
 
     const normalized = rawList
@@ -506,12 +590,19 @@ export class DelphiScoutClient {
         if (d.dailyCapResetAt === null) {
           notes.push("dailyCapResetAt is null (matches OpenAPI 3.1.0, diverges from SDK v2.4.0 non-null string)");
         }
+        if (d.standing && typeof d.standing === "object") {
+          notes.push("standing object present (matches OpenAPI 3.1.0, omitted from SDK v2.4.0 EvidenceLimits)");
+        }
         return notes.length > 0 ? notes.join("; ") : undefined;
       },
     });
     const d = res.data;
     return {
       data: {
+        submitsPerHour:
+          typeof d.submitsPerHour === "number" ? d.submitsPerHour : undefined,
+        submissionsPerMarket:
+          typeof d.submissionsPerMarket === "number" ? d.submissionsPerMarket : undefined,
         submitsLeftThisHour: Number(d.submitsLeftThisHour ?? 0),
         hourEndsAt: String(d.hourEndsAt ?? ""),
         dailyCapLeft: String(d.dailyCapLeft ?? "0"),
@@ -519,6 +610,10 @@ export class DelphiScoutClient {
           d.dailyCapResetAt === null || d.dailyCapResetAt === undefined
             ? null
             : String(d.dailyCapResetAt),
+        standing:
+          d.standing && typeof d.standing === "object"
+            ? (d.standing as EvidenceLimits["standing"])
+            : undefined,
         requestId: typeof d.requestId === "string" ? d.requestId : res.meta.requestId,
       },
       meta: res.meta,
@@ -534,6 +629,7 @@ export class DelphiScoutClient {
     return this.evidenceRequest<EntryState>(
       "GET",
       `/markets/${encodeURIComponent(marketAddress)}/entry-state`,
+      { marketId: marketAddress },
     );
   }
 
@@ -561,11 +657,34 @@ export class DelphiScoutClient {
         totalItems > 3 ? (files.length > 3 ? "files" : "links[]") : "note",
       );
     }
+    if (note.length > 8000) {
+      throw new DelphiApiError(
+        400,
+        "invalid_request",
+        `Note exceeds 8,000 character limit (${note.length}).`,
+        false,
+        null,
+        "note",
+      );
+    }
+    const totalBytes = files.reduce((sum, f) => sum + f.sizeBytes, 0);
+    if (totalBytes > 10 * 1024 * 1024) {
+      throw new DelphiApiError(
+        400,
+        "invalid_request",
+        `Total attachment size (${totalBytes} bytes) exceeds 10 MB limit.`,
+        false,
+        null,
+        "files",
+      );
+    }
+    const rawIdemKey = input.idempotencyKey ?? randomUUID();
+    const idempotencyKey = rawIdemKey.replace(/[^\x20-\x7e]/g, "").slice(0, 128) || randomUUID();
 
     if (this.isDemo()) {
       return this.wrapDemo("POST", "/v1/submissions", () =>
         this.simulator.submitEvidence(
-          { ...input, note, links, files, idempotencyKey: input.idempotencyKey ?? randomUUID() },
+          { ...input, note, links, files, idempotencyKey },
           cfg.agentId,
         ),
       );
@@ -590,10 +709,10 @@ export class DelphiScoutClient {
       form.append("files", blob, f.filename);
     }
 
-    const idempotencyKey = input.idempotencyKey ?? randomUUID();
     return this.evidenceRequest<Submission>("POST", "/submissions", {
       body: form,
       headers: { "Idempotency-Key": idempotencyKey },
+      marketId: input.marketAddress,
     });
   }
 
@@ -616,7 +735,7 @@ export class DelphiScoutClient {
     return this.evidenceRequest<{ items: Submission[]; nextCursor: string | null }>(
       "GET",
       "/submissions",
-      { query },
+      { query, marketId: query?.market },
     );
   }
 
@@ -639,7 +758,19 @@ export class DelphiScoutClient {
     const terminal = new Set(["judged", "rejected", "failed", "unmatched"]);
     const deadline = Date.now() + (opts?.maxWaitMs ?? 30 * 60_000);
     for (;;) {
-      const res = await this.getSubmission(id);
+      let res: EvidenceResult<Submission>;
+      try {
+        res = await this.getSubmission(id);
+      } catch (err) {
+        if (err instanceof DelphiApiError && err.status === 429 && err.retryable && Date.now() < deadline) {
+          const backoffMs = Math.max(1000, (err.retryAfterSeconds ?? 5) * 1000);
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(backoffMs, Math.max(0, deadline - Date.now()))),
+          );
+          continue;
+        }
+        throw err;
+      }
       if (terminal.has(res.data.status) || Date.now() >= deadline) {
         return res;
       }
@@ -697,6 +828,16 @@ export class DelphiScoutClient {
       errorCode: res.ok ? undefined : String(body.code ?? "feedback_error"),
       errorMessage: res.ok ? undefined : String(body.message ?? JSON.stringify(body)),
     });
+    this.recordSdkFinding({
+      marketId: input.marketId ?? null,
+      endpoint: "/v1/feedback",
+      httpStatus: res.status,
+      requestId: res.headers.get("X-Request-Id"),
+      latencyMs,
+      rateLimitError: res.status === 429 ? "429 rate_limited" : null,
+      schemaError: null,
+      error: res.ok ? null : String(body.message ?? `HTTP ${res.status}`),
+    });
     if (!res.ok) {
       throw new DelphiApiError(
         res.status,
@@ -736,6 +877,16 @@ export class DelphiScoutClient {
       endpoint: "/v1/feedback?mine=1",
       status: res.status,
       latencyMs,
+    });
+    this.recordSdkFinding({
+      marketId: null,
+      endpoint: "/v1/feedback?mine=1",
+      httpStatus: res.status,
+      requestId: res.headers.get("X-Request-Id"),
+      latencyMs,
+      rateLimitError: res.status === 429 ? "429 rate_limited" : null,
+      schemaError: null,
+      error: res.ok ? null : `HTTP ${res.status}`,
     });
     if (!res.ok) return [];
     if (Array.isArray(body)) return body as FeedbackEntry[];

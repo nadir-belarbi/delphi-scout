@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { CatalystClockAutopilot } from "../autopilot/catalystClock.js";
 import type { ConfigStore } from "../config.js";
 import { DelphiApiError, type DelphiScoutClient } from "../delphi/client.js";
 import { evaluateInformationGain } from "../gatekeeper/informationGain.js";
@@ -17,6 +18,7 @@ export interface ApiContext {
   config: ConfigStore;
   client: DelphiScoutClient;
   pipeline: EvidenceMiningPipeline;
+  autopilot: CatalystClockAutopilot;
   friction: FrictionLogger;
   evidenceLog: EvidenceLogStore;
 }
@@ -82,7 +84,48 @@ export async function handleApiRoute(
         authWarning,
         qualification,
         telemetry: ctx.friction.summarize(),
+        adapters: ctx.pipeline.adapterRegistry.listAdapters(),
+        outcomes: ctx.pipeline.outcomeLoop.summarize(),
+        scorecard: ctx.pipeline.adapterScorecard.summarize(),
+        verdictMonitor: ctx.pipeline.verdictMonitor.summarize(),
+        autopilot: ctx.autopilot.getStatus(),
         candidatesCount: ctx.pipeline.getCandidates().length,
+      });
+      return true;
+    }
+
+    // GET /api/autopilot — Catalyst-Clock Sniper Autopilot status & upcoming burst windows
+    if (method === "GET" && pathname === "/api/autopilot") {
+      sendJson(res, 200, { autopilot: ctx.autopilot.getStatus() });
+      return true;
+    }
+
+    // POST /api/autopilot/start — Start Catalyst-Clock Sniper Autopilot daemon
+    if (method === "POST" && pathname === "/api/autopilot/start") {
+      const body = await readJsonBody(req);
+      const status = ctx.autopilot.start({
+        backgroundIntervalMinutes:
+          typeof body.intervalMinutes === "number" ? body.intervalMinutes : 15,
+        maxSubmitPerCycle:
+          typeof body.maxSubmitPerCycle === "number" ? body.maxSubmitPerCycle : 2,
+        runImmediately: body.runImmediately !== false,
+      });
+      sendJson(res, 200, { autopilot: status });
+      return true;
+    }
+
+    // POST /api/autopilot/stop — Stop Catalyst-Clock Sniper Autopilot daemon
+    if (method === "POST" && pathname === "/api/autopilot/stop") {
+      const status = ctx.autopilot.stop();
+      sendJson(res, 200, { autopilot: status });
+      return true;
+    }
+
+    // GET /api/adapters — primary-source adapter registry + verdict feedback stats
+    if (method === "GET" && pathname === "/api/adapters") {
+      sendJson(res, 200, {
+        adapters: ctx.pipeline.adapterRegistry.listAdapters(),
+        outcomes: ctx.pipeline.outcomeLoop.summarize(),
       });
       return true;
     }
@@ -209,10 +252,11 @@ export async function handleApiRoute(
       const direction = (String(body.direction ?? "neutral") as EvidenceDirection);
       const language = (String(body.language ?? "en") as SupportedLanguage);
       const attachmentText = typeof body.attachmentText === "string" ? body.attachmentText.trim() : "";
-      const attachmentName =
+      const rawAttName =
         typeof body.attachmentName === "string" && body.attachmentName.trim()
-          ? body.attachmentName.trim()
+          ? body.attachmentName.trim().replace(/[\\/]/g, "_")
           : "manual-proof.txt";
+      const attachmentName = rawAttName.slice(0, 80) || "manual-proof.txt";
       const files: AttachmentPayload[] = attachmentText
         ? [
             {
@@ -237,7 +281,18 @@ export async function handleApiRoute(
       } catch {
         // let submit surface error
       }
-      const existingSubs = (await ctx.client.listSubmissions({ market: market.address })).data.items;
+      let limits = null;
+      try {
+        limits = (await ctx.client.getLimits()).data;
+      } catch {
+        // optional
+      }
+      let existingSubs: Awaited<ReturnType<typeof ctx.client.listSubmissions>>["data"]["items"] = [];
+      try {
+        existingSubs = (await ctx.client.listSubmissions({ market: market.address })).data.items;
+      } catch {
+        existingSubs = [];
+      }
       const cfg = ctx.config.getInternal();
       const localEntries = ctx.evidenceLog.getForMarket(market.address, cfg.mode);
 
@@ -274,11 +329,23 @@ export async function handleApiRoute(
         links,
         attachments: files,
         entryState,
+        limits,
         existingSubmissions: existingSubs,
         localLogEntries: localEntries,
         approveThreshold: cfg.gatekeeperApproveThreshold,
         reviewThreshold: cfg.gatekeeperReviewThreshold,
       });
+
+      const safetyCriticalBlocks = gate.hardBlocks.filter((b) =>
+        /manipulation|prompt-injection|Strike Shield|BLOCKED|Prohibited source|PII|1\.\.3 total items/i.test(b),
+      );
+      if (safetyCriticalBlocks.length > 0) {
+        sendJson(res, 422, {
+          error: `Safety-critical Gatekeeper block (cannot override): ${safetyCriticalBlocks.join(" | ")}`,
+          gatekeeper: gate,
+        });
+        return true;
+      }
 
       if (gate.hardBlocks.length > 0 && !body.forceOverride) {
         sendJson(res, 422, {

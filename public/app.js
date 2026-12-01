@@ -75,21 +75,41 @@ function formatHoursUntil(iso) {
   return hrs >= 48 ? `${Math.round(hrs / 24)}d (${hrs}h)` : `${hrs}h left`;
 }
 
-// ── Tabs ──────────────────────────────────────────────────────────────────
-const tabs = document.querySelectorAll('[role="tab"]');
-for (const tab of tabs) {
-  tab.addEventListener("click", () => {
-    const target = tab.dataset.tab;
-    for (const t of tabs) {
-      const active = t.dataset.tab === target;
-      t.classList.toggle("active", active);
-      t.setAttribute("aria-selected", String(active));
-    }
-    for (const panel of document.querySelectorAll('[role="tabpanel"]')) {
-      panel.hidden = panel.id !== `panel-${target}`;
-    }
-  });
+// ── Tabs (accessible roving tabindex + Arrow/Home/End keyboard navigation) ──
+const tablist = document.querySelector('[role="tablist"]');
+const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+
+function selectTab(targetTab, moveFocus = false) {
+  const target = targetTab.dataset.tab;
+  for (const t of tabs) {
+    const active = t === targetTab;
+    t.classList.toggle("active", active);
+    t.setAttribute("aria-selected", String(active));
+    t.tabIndex = active ? 0 : -1;
+  }
+  for (const panel of document.querySelectorAll('[role="tabpanel"]')) {
+    panel.hidden = panel.id !== `panel-${target}`;
+  }
+  targetTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (moveFocus) targetTab.focus();
 }
+
+for (const tab of tabs) {
+  tab.addEventListener("click", () => selectTab(tab));
+}
+
+tablist?.addEventListener("keydown", (e) => {
+  const idx = tabs.indexOf(document.activeElement);
+  if (idx < 0) return;
+  let nextIdx = idx;
+  if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+  else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === "Home") nextIdx = 0;
+  else if (e.key === "End") nextIdx = tabs.length - 1;
+  else return;
+  e.preventDefault();
+  selectTab(tabs[nextIdx], true);
+});
 
 // ── Rendering ─────────────────────────────────────────────────────────────
 function renderStatus() {
@@ -132,15 +152,33 @@ function renderStatus() {
   const tierEl = document.getElementById("kpi-tier");
   tierEl.textContent = q.tierStatus.toUpperCase();
   tierEl.style.color =
-    q.tierStatus === "standard" ? "#34d399" : q.tierStatus === "watch" ? "#fcd34d" : "#fda4af";
+    q.tierStatus === "standard" || q.tierStatus === "trusted" || q.tierStatus === "expert" || q.tierStatus === "oracle"
+      ? "#34d399"
+      : q.tierStatus === "watch"
+        ? "#fcd34d"
+        : "#fda4af";
 
   document.getElementById("kpi-accept-rate").textContent = `${q.acceptanceRatePercent}%`;
-  document.getElementById("kpi-strikes").textContent = `${q.manipulationStrikes24h} / 3`;
+  const blockAt = q.strikesBlockAt || 3;
+  const strikesEl = document.getElementById("kpi-strikes");
+  strikesEl.textContent = `${q.manipulationStrikes24h} / ${blockAt}`;
+  strikesEl.style.color = q.manipulationStrikes24h >= blockAt - 1 ? "#fda4af" : "";
+
+  const yieldEl = document.getElementById("kpi-yield");
+  if (yieldEl) {
+    yieldEl.textContent = q.standing?.yield
+      ? `Yield: ${q.standing.yield.value.toFixed(2)} nats`
+      : `Cap: ${q.standing?.submissionsPerMarket ?? 3}/mkt`;
+  }
 
   const lim = s.limits;
+  const friendlyWarning =
+    s.authWarning && /not found/i.test(s.authWarning)
+      ? "Waiting for DoraHacks → Delphi hourly wallet sync (404 gate off)."
+      : s.authWarning;
   document.getElementById("kpi-limits").textContent = lim
     ? `Hourly left: ${lim.submitsLeftThisHour} · Daily cap left: ${formatUsdc(lim.dailyCapLeft)}`
-    : s.authWarning || "Add Mainnet API key to query live account limits.";
+    : friendlyWarning || "Add Mainnet API key to query live account limits.";
 
   // Multilingual breakdown from candidates
   const counts = { ar: 0, fr: 0, es: 0, en: 0 };
@@ -171,21 +209,35 @@ function renderMarkets() {
   const tbody = document.getElementById("markets-tbody");
   const select = document.getElementById("man-market");
   if (state.markets.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No competition markets available yet (competition opens 25 Nov 2026 at 17:00 UTC / 18:00 CET). Switch to Safe Demo Mode in Settings to test end-to-end.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No competition markets returned right now. Click Refresh Markets or switch to Safe Demo Mode in API &amp; Mode to test end-to-end.</td></tr>';
     select.innerHTML = '<option value="">No markets available</option>';
     return;
   }
 
-  select.innerHTML = state.markets
+  // Sort Open + Active-Cutoff + 20%-80% Sweet-Spot markets to the top, CLOSED to the bottom
+  const sortedMarkets = [...state.markets].sort((a, b) => {
+    const rank = (m) => {
+      const msLeft = Date.parse(m.evidenceCutoffAt) - Date.now();
+      const open = m.status === "open" && (!Number.isFinite(msLeft) || msLeft > 15 * 60_000);
+      if (!open) return -1000;
+      const p = m.odds.yes;
+      const sweet = p >= 0.2 && p <= 0.8 ? 100 : 0;
+      return sweet + 4 * p * (1 - p) * 50 + Math.min(30, m.judgmentPotUsdc || 0);
+    };
+    return rank(b) - rank(a);
+  });
+
+  select.innerHTML = sortedMarkets
     .map((m) => `<option value="${escapeHtml(m.address)}">${escapeHtml(m.question.slice(0, 90))}</option>`)
     .join("");
 
-  tbody.innerHTML = state.markets
+  tbody.innerHTML = sortedMarkets
     .map((m) => {
       const entry = state.entryStates[m.address.toLowerCase()];
       const yesPct = Math.round(m.odds.yes * 100);
       const sweet = yesPct >= 20 && yesPct <= 80;
-      const slotsLeft = entry ? entry.remainingOnMarket : 3;
+      const maxSlots = entry?.standing?.submissionsPerMarket ?? 3;
+      const slotsLeft = entry ? entry.remainingOnMarket : maxSlots;
       const potLeft = entry
         ? formatUsdc(entry.judgementPotRemainingBaseUnits)
         : `$${m.judgmentPotUsdc.toFixed(2)}`;
@@ -209,13 +261,16 @@ function renderMarkets() {
             <div class="muted" style="font-size:0.74rem;margin-top:0.2rem">${sweet ? "Sweet spot" : "Extreme odds"}</div>
           </td>
           <td>
-            <strong>${slotsLeft} / 3</strong>
+            <strong>${slotsLeft} / ${maxSlots}</strong>
             <div class="muted" style="font-size:0.74rem">${entry && !entry.canSubmit ? escapeHtml(entry.reason || "closed") : "Open"}</div>
           </td>
           <td><strong>${potLeft}</strong></td>
           <td>${formatHoursUntil(m.evidenceCutoffAt)}</td>
           <td>
-            <button type="button" class="btn btn-accent btn-sm" data-mine="${escapeHtml(m.address)}">Mine EN/AR/FR/ES</button>
+            <div class="panel-actions">
+              <button type="button" class="btn btn-accent btn-sm" data-mine="${escapeHtml(m.address)}">Mine EN/AR/FR/ES</button>
+              <a class="btn btn-ghost btn-sm" href="https://news.google.com/search?q=${encodeURIComponent(m.question.replace(/[?"]/g, "").slice(0, 90))}" target="_blank" rel="noopener noreferrer">Find News</a>
+            </div>
           </td>
         </tr>
       `;
@@ -291,12 +346,42 @@ function renderCandidates() {
           ? `<div class="cand-warns"><strong>Caution:</strong> ${escapeHtml(g.warnings.join(" • "))}</div>`
           : "";
 
+      const adapterBadge = c.adapterId
+        ? `<span class="badge badge-violet">${escapeHtml(c.adapterId)}</span>`
+        : "";
+      const auditorBadge = c.auditorDecision
+        ? `<span class="badge ${c.auditorDecision === "PASS" ? "badge-green" : c.auditorDecision === "REVIEW" ? "badge-amber" : "badge-rose"}">AUDIT: ${escapeHtml(c.auditorDecision)}</span>`
+        : "";
+      const velBadge = c.oddsVelocity
+        ? `<span class="badge ${c.oddsVelocity.pricedInTriggered ? "badge-rose" : "badge-cyan"}">60m/6h Δ: ${c.oddsVelocity.deltaProb60mPp}pp/${c.oddsVelocity.deltaProb6hPp}pp</span>`
+        : "";
+      const crowdBadge = c.crowding
+        ? `<span class="badge ${c.crowding.decision === "BLOCK" ? "badge-rose" : c.crowding.decision === "REVIEW" ? "badge-amber" : "badge-cyan"}">selfCrowd: ${c.crowding.selfCrowdScore} · extRisk: ${c.crowding.externalCrowdRisk}</span>`
+        : "";
+      const resAuditBadge = c.resolutionAudit
+        ? `<span class="badge ${c.resolutionAudit.passed ? "badge-green" : "badge-amber"}">ResAudit: ${c.resolutionAudit.passed ? "OK" : "AMBIG"}</span>`
+        : "";
+      const staleBadge = c.staleSource
+        ? `<span class="badge ${c.staleSource.decision === "PASS" ? "badge-green" : c.staleSource.decision === "REVIEW" ? "badge-amber" : "badge-rose"}">Freshness: ${c.staleSource.decision}</span>`
+        : "";
+      const evNatsBadge =
+        typeof c.expectedNats === "number"
+          ? `<span class="badge badge-green">ExpNats: ${c.expectedNats.toFixed(3)} · Prio: ${(c.priorityScore ?? 0).toFixed(1)}</span>`
+          : "";
+
       return `
         <article class="cand-card ${cardClass}">
           <div class="cand-top">
             <div class="cand-tags">
               <span class="lang-chip lang-${c.language}">${c.language.toUpperCase()}</span>
               <span class="badge badge-cyan">${escapeHtml(c.source.authorityTier.replace("_", " ").toUpperCase())}</span>
+              ${adapterBadge}
+              ${auditorBadge}
+              ${resAuditBadge}
+              ${staleBadge}
+              ${velBadge}
+              ${crowdBadge}
+              ${evNatsBadge}
               <span class="badge ${verdictClass}">${g.verdict}</span>
               ${c.status === "submitted" ? '<span class="badge badge-violet">SUBMITTED</span>' : ""}
             </div>
@@ -306,7 +391,7 @@ function renderCandidates() {
           <h3 class="cand-title">${escapeHtml(c.source.title)}</h3>
           <p class="cand-excerpt">${escapeHtml(c.source.englishSummary)}</p>
           <div class="cand-metrics">
-            <span>Shift Est: <strong>+${g.estimatedConfidenceDeltaPp} pp</strong></span>
+            <span>Shift Est: <strong>+${c.derivedDeltaPp ?? g.estimatedConfidenceDeltaPp} pp</strong></span>
             <span>EV: <strong>$${g.expectedValueUsdc.toFixed(2)}</strong></span>
             <span>Bundle: <strong>${g.bundleItemCount}/3 items</strong>${c.attachments.length ? ` (+${c.attachments[0].filename})` : ""}</span>
           </div>
@@ -477,9 +562,11 @@ document.getElementById("btn-confirm-submit").addEventListener("click", async ()
     );
     await refreshAll();
   } catch (e) {
+    document.getElementById("dlg-inspect").close();
     showBanner(e.message, "err");
   } finally {
     btn.disabled = false;
+    btn.textContent = "Approve & Submit to Delphi";
   }
 });
 
@@ -668,6 +755,24 @@ document.getElementById("btn-load-draft").addEventListener("click", () => {
   showBanner("Populated $250 DX Feedback Bounty draft with verified SDK/OpenAPI drift + live telemetry.", "ok");
 });
 
+document.getElementById("btn-copy-feedback")?.addEventListener("click", async () => {
+  const payload = {
+    wallet: document.getElementById("fb-wallet").value.trim() || "0xYOUR_REGISTERED_DELPHI_WALLET",
+    area: document.getElementById("fb-area").value,
+    title: document.getElementById("fb-title").value.trim() || undefined,
+    marketId: document.getElementById("fb-market").value.trim() || undefined,
+    submissionId: document.getElementById("fb-submission").value.trim() || undefined,
+    text: document.getElementById("fb-text").value.trim(),
+    topic: "agent-competition-evidence-mining",
+  };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+    showBanner("Copied POST /v1/feedback JSON payload to clipboard.", "ok");
+  } catch {
+    showBanner("Clipboard unavailable — copy directly from the form fields.", "warn");
+  }
+});
+
 document.getElementById("feedback-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
@@ -683,6 +788,110 @@ document.getElementById("feedback-form").addEventListener("submit", async (e) =>
       }),
     });
     showBanner(`Feedback stored on Delphi Feedback API (ID: ${res.entry.id}).`, "ok");
+    await refreshAll();
+  } catch (err) {
+    showBanner(err.message, "err");
+  }
+});
+
+// ── Autopilot Strip Rendering & Toggle ────────────────────────────────────
+let autopilotPollTimer = null;
+
+function renderAutopilot() {
+  const ap = state.status?.autopilot;
+  const scorecard = state.status?.scorecard || [];
+  if (!ap) return;
+
+  const strip = document.getElementById("autopilot-strip");
+  const badge = document.getElementById("autopilot-badge");
+  const summary = document.getElementById("autopilot-summary");
+  const nextEl = document.getElementById("autopilot-next");
+  const btn = document.getElementById("btn-autopilot");
+
+  strip.classList.toggle("autopilot-on", Boolean(ap.running));
+  if (ap.running) {
+    btn.textContent = "Stop Autopilot";
+    btn.className = "btn btn-ghost";
+    badge.className = ap.activeBurst ? "badge badge-green" : "badge badge-cyan";
+    badge.textContent = ap.activeBurst ? "BURST ACTIVE" : ap.inProgress ? "SCANNING..." : "AUTOPILOT ON";
+    summary.textContent = ap.lastCycle
+      ? `Cycle #${ap.lastCycle.cycleNumber}: ${ap.lastCycle.message} (Total auto-submitted: ${ap.totalSubmitted})`
+      : `Sniper active (${ap.backgroundIntervalMinutes}m loop + 10s catalyst bursts).`;
+    nextEl.textContent = ap.nextRunAt
+      ? `Next scan: ${new Date(ap.nextRunAt).toLocaleTimeString()}`
+      : "Running cycle now...";
+    if (!autopilotPollTimer) {
+      autopilotPollTimer = setInterval(() => {
+        refreshAll().catch(() => {});
+      }, 15_000);
+    }
+  } else {
+    btn.textContent = "Start Autopilot";
+    btn.className = "btn btn-accent";
+    badge.className = ap.pausedReason ? "badge badge-rose" : "badge badge-amber";
+    badge.textContent = ap.pausedReason ? "PAUSED (SAFETY)" : "AUTOPILOT OFF";
+    summary.textContent =
+      ap.pausedReason ||
+      (ap.lastCycle
+        ? `Stopped · Last cycle: ${ap.lastCycle.message}`
+        : "Sniper idle — click Start Autopilot for hands-free EV_nats winner selection & Catalyst Burst polling.");
+    nextEl.textContent = "2/5 hourly slots reserved for bursts";
+    if (autopilotPollTimer) {
+      clearInterval(autopilotPollTimer);
+      autopilotPollTimer = null;
+    }
+  }
+
+  const catEl = document.getElementById("catalyst-countdown-list");
+  const upcoming = ap.upcomingCatalysts || [];
+  catEl.innerHTML = upcoming
+    .slice(0, 5)
+    .map((u) => {
+      const mins = Math.round(u.minutesUntilTrigger);
+      const when = u.inBurstNow
+        ? "BURST NOW"
+        : mins >= 120
+          ? `in ${Math.round(mins / 60)}h`
+          : `in ${Math.max(1, mins)}m`;
+      return `<span class="catalyst-chip ${u.inBurstNow ? "burst-now" : ""}" title="${escapeHtml(u.triggerAtUtc)}"><strong>${escapeHtml(when)}</strong> ${escapeHtml(u.label.slice(0, 44))}</span>`;
+    })
+    .join("");
+
+  const scEl = document.getElementById("adapter-scorecard-list");
+  if (scorecard.length > 0) {
+    scEl.innerHTML = scorecard
+      .slice(0, 6)
+      .map((r) => {
+        const cls =
+          r.calibratedStatus === "PROMOTED"
+            ? "badge-green"
+            : r.calibratedStatus === "COOLDOWN" || r.calibratedStatus === "DEMOTED"
+              ? "badge-rose"
+              : "badge-cyan";
+        return `<span class="badge ${cls}">${escapeHtml(r.adapterId)}: ${r.accepted}/${r.totalJudged} (${Math.round(r.acceptanceRate * 100)}%) · ${r.calibratedStatus}</span>`;
+      })
+      .join("");
+  } else {
+    scEl.innerHTML = "";
+  }
+}
+
+document.getElementById("btn-autopilot")?.addEventListener("click", async () => {
+  const running = Boolean(state.status?.autopilot?.running);
+  try {
+    if (running) {
+      await api("/api/autopilot/stop", { method: "POST" });
+      showBanner("Catalyst-Clock Sniper Autopilot stopped.", "warn");
+    } else {
+      await api("/api/autopilot/start", {
+        method: "POST",
+        body: JSON.stringify({ intervalMinutes: 15, maxSubmitPerCycle: 2, runImmediately: true }),
+      });
+      showBanner(
+        "Catalyst-Clock Sniper Autopilot STARTED! Background 15m + 10s Catalyst Bursts + EV_nats ranker + 2/5 burst slot reserve active.",
+        "ok",
+      );
+    }
     await refreshAll();
   } catch (err) {
     showBanner(err.message, "err");
@@ -711,6 +920,7 @@ async function refreshAll() {
     `Source: ${marketsData.source} · ${state.markets.length} market(s) loaded.`;
 
   renderStatus();
+  renderAutopilot();
   renderMarkets();
   renderCandidates();
   renderSubmissions();

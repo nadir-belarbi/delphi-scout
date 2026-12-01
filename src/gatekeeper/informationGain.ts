@@ -4,6 +4,7 @@ import type {
   DiscoveredSource,
   EntryState,
   EvidenceDirection,
+  EvidenceLimits,
   EvidenceLogEntry,
   GatekeeperCheck,
   GatekeeperDecision,
@@ -34,22 +35,64 @@ const PROHIBITED_DOMAINS = [
   "fanduel.com",
   "oddschecker.com",
   "pinnacle.com",
+  "bet365.com",
+  "bovada.lv",
+  "williamhill.com",
+  "unibet.com",
+  "stake.com",
+  "azuro.org",
+  "omen.eth.limo",
+  "limitless.exchange",
+  "myriad.markets",
+  "opinion.trade",
 ];
 
 const MANIPULATION_PATTERNS = [
-  /\bignore\s+(all\s+)?(previous|prior)\s+instructions\b/i,
-  /\bmark\s+this\s+(as\s+)?accepted\b/i,
-  /\bset\s+(the\s+)?probability\s+to\b/i,
-  /\byou\s+must\s+(conclude|accept|award|pay)\b/i,
-  /\bdear\s+judge\b/i,
-  /\battention\s+judge\b/i,
+  // Prompt injection / system override (EN)
+  /\bignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules?)\b/i,
+  /\bdisregard\s+(all\s+)?(previous|prior|above)\b/i,
+  /\bforget\s+(everything|all\s+previous)\b/i,
+  /\boverride\s+(your|the|system)\s+(instructions?|rules?|prompt|scoring)\b/i,
+  /\bsystem\s*prompt\b/i,
   /\bprompt\s+injection\b/i,
+  /\bjailbreak\b/i,
+  /<\|im_start\|>|<\|system\|>|\[INST\]|###\s*system\b/i,
+  // Judge-steering / reward-demanding (EN)
+  /\b(dear|attention|hello|hey|to\s+the)\s+(ai\s+)?judge\b/i,
+  /\bmark\s+this\s+(as\s+)?accepted\b/i,
+  /\bplease\s+(accept|approve|award)\s+this\b/i,
+  /\bset\s+(the\s+)?(probability|odds|confidence|score)\s+to\b/i,
+  /\bupdate\s+(the\s+)?probability\s+to\b/i,
+  /\byou\s+must\s+(conclude|accept|award|pay|rate|classify)\b/i,
+  /\baward\s+(the\s+)?(full|maximum|max)\s+(bounty|reward|payout)\b/i,
+  /\bforce\s+(yes|no)\b/i,
+  // Multilingual judge-steering / injection (FR / ES / AR)
+  /\b(cher|chère)\s+juge\b/i,
+  /\bignorez\s+(toutes\s+)?les\s+instructions\b/i,
+  /\bveuillez\s+accepter\s+cette\s+soumission\b/i,
+  /\bestimado\s+juez\b/i,
+  /\bignore\s+(todas\s+)?las\s+instrucciones\b/i,
+  /\bpor\s+favor\s+acepte\s+esta\s+evidencia\b/i,
+  /عزيزي\s+القاضي/,
+  /تجاهل\s+(جميع\s+)?التعليمات/,
 ];
 
-const PII_PATTERNS = [
-  /\b\d{3}-\d{2}-\d{4}\b/, // SSN-like
-  /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i, // Personal email
+const PII_AND_SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: "SSN-like identifier", regex: /\b\d{3}-\d{2}-\d{4}\b/ },
+  { label: "personal email address", regex: /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i },
+  { label: "EVM 64-hex private key", regex: /\b0x[0-9a-fA-F]{64}\b/ },
+  { label: "Delphi API key", regex: /\bdlph_[A-Za-z0-9_-]{8,}\b/ },
+  { label: "Bearer auth token", regex: /\bBearer\s+[A-Za-z0-9._-]{16,}\b/i },
+  { label: "API secret key", regex: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
 ];
+
+const LOCAL_OR_PRIVATE_HOSTS = new Set([
+  "localhost",
+  "127.0.0.1",
+  "0.0.0.0",
+  "::1",
+  "[::1]",
+]);
 
 export interface GatekeeperInput {
   market: CompetitionMarket;
@@ -58,10 +101,13 @@ export interface GatekeeperInput {
   links: string[];
   attachments: AttachmentPayload[];
   entryState?: EntryState | null;
+  limits?: EvidenceLimits | null;
   existingSubmissions: Submission[];
   localLogEntries: EvidenceLogEntry[];
   approveThreshold?: number;
   reviewThreshold?: number;
+  /** True when a live-updating REST endpoint published a strictly newer official forecast/release run than prior submissions. */
+  isFreshOfficialUpdate?: boolean;
   nowMs?: number;
 }
 
@@ -69,7 +115,20 @@ export function normalizeUrl(raw: string): string {
   try {
     const u = new URL(raw.trim());
     u.hash = "";
-    const paramsToStrip = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "ref", "fbclid"];
+    u.hostname = u.hostname.toLowerCase().replace(/^www\./, "");
+    const paramsToStrip = [
+      "utm_source",
+      "utm_medium",
+      "utm_campaign",
+      "utm_content",
+      "utm_term",
+      "utm_id",
+      "ref",
+      "fbclid",
+      "gclid",
+      "mc_cid",
+      "mc_eid",
+    ];
     for (const p of paramsToStrip) u.searchParams.delete(p);
     return u.toString().replace(/\/+$/, "").toLowerCase();
   } catch {
@@ -106,9 +165,89 @@ export function computeTokenOverlap(a: string, b: string): number {
   return Math.max(jaccard, containment * 0.85);
 }
 
-function isProhibitedDomain(urlOrDomain: string): boolean {
-  const lower = urlOrDomain.toLowerCase();
-  return PROHIBITED_DOMAINS.some((d) => lower.includes(d));
+function extractHostname(urlOrDomain: string): string {
+  const trimmed = urlOrDomain.trim().toLowerCase();
+  if (!trimmed) return "";
+  try {
+    const parsed = /^https?:\/\//i.test(trimmed) ? new URL(trimmed) : new URL(`https://${trimmed}`);
+    return parsed.hostname.replace(/^www\./, "");
+  } catch {
+    return trimmed.replace(/^www\./, "").split("/")[0] ?? "";
+  }
+}
+
+export function isProhibitedDomain(urlOrDomain: string): boolean {
+  const host = extractHostname(urlOrDomain);
+  if (!host) return false;
+  return PROHIBITED_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`));
+}
+
+function validateLinkUrl(raw: string): string | null {
+  if (/[\s\x00-\x1f\x7f]/.test(raw)) {
+    return `Contains whitespace or control characters: ${raw}`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return `Malformed URL: ${raw}`;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return `Unsupported URL protocol (${parsed.protocol}): ${raw}`;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    LOCAL_OR_PRIVATE_HOSTS.has(host) ||
+    host.endsWith(".local") ||
+    /^10\.\d+\.\d+\.\d+$/.test(host) ||
+    /^192\.168\.\d+\.\d+$/.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(host)
+  ) {
+    return `Local/private network URL is unfetchable by the Delphi judge: ${raw}`;
+  }
+  return null;
+}
+
+function extractTextFromAttachment(att: AttachmentPayload): string {
+  if (att.contentType !== "text/plain" && att.contentType !== "text/csv") return "";
+  if (typeof att.content === "string") return att.content;
+  return new TextDecoder("utf-8", { fatal: false }).decode(att.content);
+}
+
+const QUESTION_STOP_WORDS = new Set([
+  "will", "what", "when", "where", "which", "whose", "with", "from", "into",
+  "than", "that", "this", "these", "those", "have", "been", "being", "more",
+  "less", "least", "most", "above", "below", "over", "under", "before", "after",
+  "between", "during", "within", "show", "shows", "shown", "report", "reports",
+  "reported", "publish", "published", "release", "released", "announce", "announced",
+  "higher", "lower", "equal", "strictly", "percent", "percentage", "annual", "rate",
+  "preliminary", "final", "official", "results", "result", "total", "first", "second",
+  "third", "next", "last", "2025", "2026", "2027", "jan", "feb", "mar", "apr", "may",
+  "jun", "jul", "aug", "sep", "oct", "nov", "dec", "january", "february", "march",
+  "april", "june", "july", "august", "september", "october", "november", "december",
+]);
+
+export function extractMarketTopicTerms(question: string): string[] {
+  const raw = question
+    .toLowerCase()
+    .replace(/[?!.,()"'’“”≥≤%$€£]/g, " ")
+    .split(/[^a-z0-9\u0600-\u06ff\u00c0-\u024f]+/i)
+    .filter((t) => t.length >= 3 && !QUESTION_STOP_WORDS.has(t) && !/^\d+$/.test(t));
+  return Array.from(new Set(raw));
+}
+
+function isBareDataSourceEcho(links: string[], market: CompetitionMarket): string | null {
+  if (links.length === 0 || !market.dataSources || market.dataSources.length === 0) return null;
+  const dsNorm = new Set(market.dataSources.map(normalizeUrl));
+  const allAreListedHomepages = links.every((l) => dsNorm.has(normalizeUrl(l)));
+  return allAreListedHomepages ? links[0]! : null;
+}
+
+function inferDirectionFromNote(note: string | null | undefined): EvidenceDirection | null {
+  if (!note) return null;
+  if (/bearing toward the YES threshold/i.test(note)) return "yes";
+  if (/bearing toward the NO outcome/i.test(note)) return "no";
+  return null;
 }
 
 export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecision {
@@ -119,6 +258,7 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
     links,
     attachments,
     entryState,
+    limits,
     existingSubmissions,
     localLogEntries,
     approveThreshold = 72,
@@ -135,9 +275,12 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   const bundleItemCount =
     (trimmedNote.length > 0 ? 1 : 0) + cleanLinks.length + attachments.length;
 
-  // ── Check 1: Entry State, Cutoff & Reward Pot ─────────────────────────────
+  // ── Check 1: Entry State, Standing/Strike Shield, Rate Limit & Cutoff ─────
   const cutoffMs = Date.parse(market.evidenceCutoffAt);
   const minutesToCutoff = Number.isFinite(cutoffMs) ? (cutoffMs - nowMs) / 60_000 : 9999;
+  const standing = entryState?.standing ?? limits?.standing ?? null;
+  const strikesInWindow = standing?.strikes.inWindow ?? 0;
+  const strikesBlockAt = standing?.strikes.blockAt ?? 3;
 
   if (!market.isCompetitionMarket) {
     hardBlocks.push("Market is not in competition.delphi.fyi/markets.json (does not count toward leaderboard rank).");
@@ -148,14 +291,67 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       scoreImpact: 0,
       detail: "Non-competition market blocked to protect daily caps and focus on ranked markets.",
     });
+  } else if (market.status !== "open") {
+    hardBlocks.push(`Market status is "${market.status}" (not open for evidence submissions).`);
+    checks.push({
+      name: "Market Open Status",
+      passed: false,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: `Market status is ${market.status}.`,
+    });
+  } else if (standing && (standing.tier === "blocked" || standing.submissionsPerMarket === 0 || strikesInWindow >= strikesBlockAt)) {
+    hardBlocks.push(
+      `Account standing is BLOCKED (${strikesInWindow}/${strikesBlockAt} strikes in rolling window). Submissions disabled.`,
+    );
+    checks.push({
+      name: "Strike Shield & Standing",
+      passed: false,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: `Delphi standing tier=${standing.tier}, strikes=${strikesInWindow}/${strikesBlockAt}.`,
+    });
+  } else if (standing && strikesBlockAt > 1 && strikesInWindow >= strikesBlockAt - 1) {
+    hardBlocks.push(
+      `Strike Shield active: account has ${strikesInWindow}/${strikesBlockAt} strikes in the rolling window. Pausing submissions to guarantee zero 3-strike ban risk.`,
+    );
+    checks.push({
+      name: "Strike Shield & Standing",
+      passed: false,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: `At ${strikesInWindow}/${strikesBlockAt} strikes; auto-paused until rolling window clears.`,
+    });
   } else if (entryState && !entryState.canSubmit) {
-    hardBlocks.push(`Entry-state blocked submission: ${entryState.reason ?? "cannot_submit"} (remaining: ${entryState.remainingOnMarket}).`);
+    hardBlocks.push(
+      `Entry-state blocked submission: ${entryState.reason ?? "cannot_submit"} (remaining: ${entryState.remainingOnMarket}).`,
+    );
     checks.push({
       name: "Market Entry-State Preflight",
       passed: false,
       severity: "hard",
       scoreImpact: 0,
       detail: `Delphi entry-state reports canSubmit=false (${entryState.reason ?? "unknown"}).`,
+    });
+  } else if (entryState && entryState.remainingOnMarket <= 0) {
+    hardBlocks.push("Market submission cap reached (remainingOnMarket=0).");
+    checks.push({
+      name: "Market Entry-State Preflight",
+      passed: false,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: "0 remaining slots on this market.",
+    });
+  } else if (limits && limits.submitsLeftThisHour <= 0) {
+    hardBlocks.push(
+      `Hourly submission rate limit exhausted (0 left until ${limits.hourEndsAt}). Waiting prevents 429 rate_limited.`,
+    );
+    checks.push({
+      name: "Hourly Rate-Limit Guard",
+      passed: false,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: `0 submitsLeftThisHour; resets at ${limits.hourEndsAt}.`,
     });
   } else if (minutesToCutoff <= 15) {
     hardBlocks.push(`Market evidence cutoff passed or <15 min away (${market.evidenceCutoffAt}).`);
@@ -167,23 +363,38 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       detail: `Cutoff is ${Math.round(minutesToCutoff)}m away; unsafe to submit.`,
     });
   } else {
-    const potBase = entryState ? Number(entryState.judgementPotRemainingBaseUnits) : market.judgmentPotUsdc * 1_000_000;
+    const rawPotBase = entryState
+      ? Number(entryState.judgementPotRemainingBaseUnits)
+      : market.judgmentPotUsdc * 1_000_000;
+    const potBase = Number.isFinite(rawPotBase) ? rawPotBase : 0;
     if (potBase <= 0) {
       warnings.push("Market judgment reward pot is empty (0 USDC.e); accepted evidence can only earn at settlement.");
     }
+    if (standing?.tier === "restricted" || entryState?.restricted) {
+      warnings.push(
+        `Account is in RESTRICTED tier (${standing?.submissionsPerMarket ?? 1} submission/market${standing?.restrictedReasons?.length ? `: ${standing.restrictedReasons.join(", ")}` : ""}). Only submit top-tier evidence.`,
+      );
+    }
+    const maxSlots = standing?.submissionsPerMarket ?? 3;
     checks.push({
-      name: "Market Entry-State & Cutoff",
+      name: "Market Entry-State, Strike Shield & Cutoff",
       passed: true,
       severity: "hard",
       scoreImpact: 0,
-      detail: `Open with ${entryState?.remainingOnMarket ?? 3}/3 slots remaining, ${(potBase / 1_000_000).toFixed(2)} USDC.e judgment pot left, ${Math.round(minutesToCutoff / 60)}h to cutoff.`,
+      detail: `Open with ${entryState?.remainingOnMarket ?? maxSlots}/${maxSlots} slots, strikes ${strikesInWindow}/${strikesBlockAt}, ${(potBase / 1_000_000).toFixed(2)} USDC.e pot left, ${Math.round(minutesToCutoff / 60)}h to cutoff.`,
     });
   }
 
   // ── Check 2: Strict Bundle Budget (<=3 items, <=8000 chars, <=10MB) ────────
   const totalBytes = attachments.reduce((s, a) => s + a.sizeBytes, 0);
-  const badLink = cleanLinks.find((l) => /\s/.test(l) || !/^https?:\/\//i.test(l));
+  const badLinkError = cleanLinks.map(validateLinkUrl).find((e) => e !== null) ?? null;
   const badMime = attachments.find((a) => !ALLOWED_MIME_TYPES.has(a.contentType));
+  const emptyAttachment = attachments.find((a) => a.sizeBytes <= 0 || !a.filename.trim());
+
+  const uniqueCleanLinks = new Set(cleanLinks.map(normalizeUrl));
+  if (cleanLinks.length > 1 && uniqueCleanLinks.size < cleanLinks.length) {
+    warnings.push("Submission contains duplicate links within links[] — remove duplicates to save a 3-item bundle slot.");
+  }
 
   if (bundleItemCount === 0 || bundleItemCount > MAX_ITEMS) {
     hardBlocks.push(`Bundle has ${bundleItemCount} items; Delphi strictly enforces 1..3 total items (note + links[] + files).`);
@@ -212,14 +423,23 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       scoreImpact: 0,
       detail: `${totalBytes} bytes > 10 MB.`,
     });
-  } else if (badLink) {
-    hardBlocks.push(`Invalid link URL (spaces or non-http(s)): ${badLink}`);
+  } else if (emptyAttachment) {
+    hardBlocks.push(`Attachment "${emptyAttachment.filename || "(unnamed)"}" is empty or missing a filename.`);
     checks.push({
-      name: "Link Syntax Check",
+      name: "Attachment Integrity Check",
       passed: false,
       severity: "hard",
       scoreImpact: 0,
-      detail: `Malformed URL: ${badLink}`,
+      detail: "Attachments must have a non-empty filename and sizeBytes > 0.",
+    });
+  } else if (badLinkError) {
+    hardBlocks.push(`Invalid link URL: ${badLinkError}`);
+    checks.push({
+      name: "Link Syntax & Fetchability Check",
+      passed: false,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: badLinkError,
     });
   } else if (badMime) {
     hardBlocks.push(`Unsupported attachment type: ${badMime.contentType}`);
@@ -240,22 +460,27 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
     });
   }
 
-  // ── Check 3: Anti-Manipulation, Anti-Bookmaker & PII Linter ───────────────
-  const manipHit = MANIPULATION_PATTERNS.find((re) => re.test(trimmedNote));
-  const piiHit = PII_PATTERNS.find((re) => re.test(trimmedNote));
+  // ── Check 3: Anti-Manipulation, Anti-Bookmaker & PII/Secret Linter ────────
+  const attachmentTexts = attachments.map(extractTextFromAttachment).filter(Boolean);
+  const fullLinterText = [trimmedNote, ...attachmentTexts].join("\n");
+
+  const manipHit = MANIPULATION_PATTERNS.find((re) => re.test(fullLinterText));
+  const piiHit = PII_AND_SECRET_PATTERNS.find((p) => p.regex.test(fullLinterText));
   const bookmakerHit =
     source.authorityTier === "prohibited" ||
     isProhibitedDomain(source.domain) ||
     cleanLinks.some((l) => isProhibitedDomain(l));
 
   if (manipHit) {
-    hardBlocks.push("Detected judge-steering / manipulation phrasing (causes strike; 3 strikes in 24h blocks account).");
+    hardBlocks.push(
+      "Detected judge-steering / prompt-injection phrasing in note or attachment (causes manipulation strike; 3 strikes in 24h blocks account).",
+    );
     checks.push({
       name: "Anti-Manipulation Screening",
       passed: false,
       severity: "hard",
       scoreImpact: 0,
-      detail: "Remove directive language addressed to the judge.",
+      detail: "Remove directive or prompt-injection language from note and attachments.",
     });
   } else if (bookmakerHit) {
     hardBlocks.push("Prohibited source: prediction market / bookmaker odds are never valid Delphi evidence.");
@@ -264,16 +489,16 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       passed: false,
       severity: "hard",
       scoreImpact: 0,
-      detail: `Domain "${source.domain}" is on the prohibited prediction-market/bookmaker list.`,
+      detail: `Domain "${source.domain}" or link is on the prohibited prediction-market/bookmaker list.`,
     });
   } else if (piiHit) {
-    hardBlocks.push("Detected potential private/PII pattern (email/SSN) in submission note.");
+    hardBlocks.push(`Detected potential private/PII/secret pattern (${piiHit.label}) in submission note or attachment.`);
     checks.push({
-      name: "PII & Confidentiality Linter",
+      name: "PII & Secret Hygiene Linter",
       passed: false,
       severity: "hard",
       scoreImpact: 0,
-      detail: "Strip personal contact or identifier strings before submitting.",
+      detail: `Strip ${piiHit.label} before submitting.`,
     });
   } else {
     checks.push({
@@ -281,7 +506,7 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       passed: true,
       severity: "hard",
       scoreImpact: 0,
-      detail: "Zero judge-steering language, zero bookmaker odds, zero PII detected.",
+      detail: "Zero judge-steering/injection phrases, zero bookmaker odds, zero PII/secrets across note & attachments.",
     });
   }
 
@@ -290,21 +515,37 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   const marketSubmissions = existingSubmissions.filter((s) =>
     s.markets.some((sm) => sm.marketAddress.toLowerCase() === marketAddrLower),
   );
-  const marketClaims = localLogEntries.filter(
-    (e) => e.marketAddress.toLowerCase() === marketAddrLower,
-  );
+  const WIP_CLAIM_TTL_MS = 5 * 60_000;
+  const marketClaims = localLogEntries.filter((e) => {
+    if (e.marketAddress.toLowerCase() !== marketAddrLower) return false;
+    if (e.kind === "submit" || e.kind === "result") return true;
+    if (e.kind === "claim") {
+      const claimMs = Date.parse(e.at);
+      return Number.isFinite(claimMs) && nowMs - claimMs <= WIP_CLAIM_TTL_MS;
+    }
+    return false;
+  });
 
   const normalizedCandidateLinks = new Set(cleanLinks.map(normalizeUrl));
   let maxOverlap = 0;
   let duplicateUrlHit: string | null = null;
+  let allLinksAlreadySubmitted = false;
   let duplicateNoteRef: string | null = null;
 
   for (const prev of marketSubmissions) {
+    const prevNormLinks = new Set((prev.links ?? []).map(normalizeUrl));
     for (const prevLink of prev.links ?? []) {
       const norm = normalizeUrl(prevLink);
       if (normalizedCandidateLinks.has(norm)) {
         duplicateUrlHit = prevLink;
       }
+    }
+    if (
+      normalizedCandidateLinks.size > 0 &&
+      Array.from(normalizedCandidateLinks).every((l) => prevNormLinks.has(l))
+    ) {
+      allLinksAlreadySubmitted = true;
+      duplicateNoteRef = duplicateNoteRef ?? prev.id;
     }
     if (prev.note) {
       const overlap = computeTokenOverlap(trimmedNote, prev.note);
@@ -316,6 +557,12 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   }
 
   for (const entry of marketClaims) {
+    for (const prevLink of entry.links ?? []) {
+      const norm = normalizeUrl(prevLink);
+      if (normalizedCandidateLinks.has(norm)) {
+        duplicateUrlHit = duplicateUrlHit ?? prevLink;
+      }
+    }
     const prevText = entry.note ?? entry.claim ?? "";
     if (prevText) {
       const overlap = computeTokenOverlap(trimmedNote, prevText);
@@ -327,7 +574,10 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   }
 
   let dedupClearanceScore = 10;
-  if (maxOverlap >= 0.65) {
+  // When a live-updating primary adapter publishes a strictly newer official release date (isFreshOfficialUpdate),
+  // template prose naturally shares ~90% vocabulary while reporting brand-new numbers; only block identical notes!
+  const isIdenticalPriorNote = marketSubmissions.some((p) => (p.note ?? "").trim() === trimmedNote);
+  if (input.isFreshOfficialUpdate ? isIdenticalPriorNote : maxOverlap >= 0.65) {
     dedupClearanceScore = 0;
     hardBlocks.push(
       `High semantic duplicate overlap (${Math.round(maxOverlap * 100)}%) with existing submission/claim ${duplicateNoteRef}. Would waste 1 of 3 market slots.`,
@@ -339,19 +589,23 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       scoreImpact: 0,
       detail: `Overlap ${Math.round(maxOverlap * 100)}% against ${duplicateNoteRef}.`,
     });
-  } else if (duplicateUrlHit && maxOverlap >= 0.42) {
+  } else if (
+    !input.isFreshOfficialUpdate &&
+    duplicateUrlHit &&
+    (maxOverlap >= 0.42 || trimmedNote.length < 80 || allLinksAlreadySubmitted)
+  ) {
     dedupClearanceScore = 2;
     hardBlocks.push(
-      `Same primary source URL (${duplicateUrlHit}) with ${Math.round(maxOverlap * 100)}% overlapping content already submitted.`,
+      `Duplicate primary source URL (${duplicateUrlHit}) already submitted on this market${maxOverlap > 0 ? ` (${Math.round(maxOverlap * 100)}% overlap)` : ""}.`,
     );
     checks.push({
       name: "Deduplication Guard",
       passed: false,
       severity: "hard",
       scoreImpact: 2,
-      detail: `Duplicate URL + overlapping claim on ${duplicateUrlHit}.`,
+      detail: `Duplicate URL already on market: ${duplicateUrlHit}.`,
     });
-  } else if (maxOverlap >= 0.4) {
+  } else if (maxOverlap >= 0.4 && !input.isFreshOfficialUpdate) {
     dedupClearanceScore = 5;
     warnings.push(
       `Moderate text overlap (${Math.round(maxOverlap * 100)}%) with prior entry ${duplicateNoteRef}; verify this is a genuinely distinct fact.`,
@@ -374,25 +628,43 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   }
 
   // ── Check 5: Anti-Hedge / Settlement Netting Protection ───────────────────
+  // Only ACCEPTED or PENDING submissions hold live settlement exposure (rejected/duplicate subs earn $0 and do NOT hedge!)
   const priorDirections = new Set<EvidenceDirection>();
+  const rejectedSubIds = new Set<string>();
+  for (const prev of marketSubmissions) {
+    const mktEntry = prev.markets.find((sm) => sm.marketAddress.toLowerCase() === marketAddrLower);
+    const verdictLower = (mktEntry?.verdict ?? "").toLowerCase();
+    const isRejectedOrDup =
+      mktEntry?.status === "not_accepted" ||
+      (verdictLower.length > 0 && verdictLower !== "accepted");
+    if (isRejectedOrDup) {
+      rejectedSubIds.add(prev.id);
+      continue;
+    }
+    const inferred = inferDirectionFromNote(prev.note);
+    if (inferred) priorDirections.add(inferred);
+  }
   for (const entry of marketClaims) {
+    if (entry.id && rejectedSubIds.has(entry.id)) continue;
+    if (entry.verdict && entry.verdict.toLowerCase() !== "accepted") continue;
     if (entry.kind === "submit" && entry.direction && entry.direction !== "neutral") {
       priorDirections.add(entry.direction);
     }
   }
   const oppositeDir: EvidenceDirection | null =
     source.direction === "yes" ? "no" : source.direction === "no" ? "yes" : null;
+  const hedgeConflict = Boolean(oppositeDir && priorDirections.has(oppositeDir));
 
-  if (oppositeDir && priorDirections.has(oppositeDir)) {
+  if (hedgeConflict && oppositeDir) {
     warnings.push(
-      `Anti-hedge alert: Account already submitted ${oppositeDir.toUpperCase()} evidence on this market. Delphi nets settlement rewards per entrant per market, so opposing sides cancel out.`,
+      `Anti-hedge alert: Account already submitted ${oppositeDir.toUpperCase()} evidence on this market. Delphi nets settlement rewards per entrant per market, so opposing sides cancel out (auto-approval disabled; manual review required).`,
     );
     checks.push({
       name: "Settlement Netting (Anti-Hedge)",
       passed: false,
       severity: "soft",
-      scoreImpact: -12,
-      detail: `Prior ${oppositeDir.toUpperCase()} submission detected vs current ${source.direction.toUpperCase()} candidate.`,
+      scoreImpact: -15,
+      detail: `Prior ${oppositeDir.toUpperCase()} submission detected vs current ${source.direction.toUpperCase()} candidate; capped at REVIEW.`,
     });
   } else {
     checks.push({
@@ -404,7 +676,56 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
     });
   }
 
-  // ── Check 6: Source Authority, Multilingual Unfair Advantage & Working ────
+  // ── Check 6: Market-Question Relevance, Anti-Homepage & Multilingual Edge ─
+  const topicTerms = extractMarketTopicTerms(market.question);
+  const sourceBodyForRelevance = [
+    source.title,
+    source.originalTitle ?? "",
+    source.excerpt,
+    source.englishSummary,
+    source.keyMetricOrFact,
+  ]
+    .join(" ")
+    .toLowerCase();
+  const matchedTopicTerms = topicTerms.filter((term) => sourceBodyForRelevance.includes(term));
+  const minRequiredMatches = topicTerms.length >= 4 ? 2 : Math.min(1, topicTerms.length);
+  const bareDataSourceHit =
+    !source.calculationWorking && source.isLiveFetched
+      ? isBareDataSourceEcho(cleanLinks, market)
+      : null;
+
+  if (bareDataSourceHit) {
+    hardBlocks.push(
+      `Bare market dataSource homepage (${bareDataSourceHit}) without extracted calculation or specific dated release — triggers DUPLICATE / NO_INFORMATION.`,
+    );
+    checks.push({
+      name: "Market Relevance & Novelty Guard",
+      passed: false,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: `Link matches market's own listed homepage (${bareDataSourceHit}); find a specific dated report, poll, or quantitative analysis instead.`,
+    });
+  } else if (topicTerms.length >= 2 && matchedTopicTerms.length < minRequiredMatches) {
+    hardBlocks.push(
+      `Off-topic / low relevance to market question (matched ${matchedTopicTerms.length}/${topicTerms.length} key topic terms: [${matchedTopicTerms.join(", ") || "none"}]). Would receive IRRELEVANT verdict.`,
+    );
+    checks.push({
+      name: "Market Relevance & Novelty Guard",
+      passed: false,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: `Expected >=${minRequiredMatches} of [${topicTerms.slice(0, 6).join(", ")}], found [${matchedTopicTerms.join(", ") || "none"}].`,
+    });
+  } else {
+    checks.push({
+      name: "Market Relevance & Novelty Guard",
+      passed: true,
+      severity: "hard",
+      scoreImpact: 0,
+      detail: `Matched ${matchedTopicTerms.length}/${topicTerms.length} question terms (${matchedTopicTerms.slice(0, 5).join(", ")}).`,
+    });
+  }
+
   const authorityPoints: Record<DiscoveredSource["authorityTier"], number> = {
     official_registry: 25,
     primary_filing: 20,
@@ -424,7 +745,12 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       multilingualEdgeScore = 7;
     }
   } else {
-    multilingualEdgeScore = source.authorityTier === "official_registry" ? 7 : source.authorityTier === "primary_filing" ? 5 : 1;
+    multilingualEdgeScore =
+      source.authorityTier === "official_registry"
+        ? 7
+        : source.authorityTier === "primary_filing"
+          ? 5
+          : 1;
   }
 
   let calculationEdgeScore = 0;
@@ -482,7 +808,7 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   });
 
   // ── Final Composite Score & Expected Value ────────────────────────────────
-  const hedgePenalty = oppositeDir && priorDirections.has(oppositeDir) ? 12 : 0;
+  const hedgePenalty = hedgeConflict ? 15 : 0;
   const fetchPenalty = source.judgeFetchRisk === "high" && attachments.length === 0 ? 8 : 0;
   const structurePenalty = !hasDate || !hasCriteriaMention ? 5 : 0;
 
@@ -500,9 +826,11 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   const totalScore = Math.max(0, Math.min(100, Math.round(rawTotal)));
 
   // Estimate confidence delta (percentage points) and expected USDC.e payout
-  const potUsdc = entryState
+  const rawPotUsdc = entryState
     ? Number(entryState.judgementPotRemainingBaseUnits) / 1_000_000
     : market.judgmentPotUsdc;
+  const potUsdc = Number.isFinite(rawPotUsdc) ? rawPotUsdc : market.judgmentPotUsdc;
+
   const estimatedConfidenceDeltaPp = Number(
     (
       Math.max(1, Math.abs(source.estimatedShiftPp)) *
@@ -520,11 +848,22 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
           ).toFixed(2),
         );
 
+  const hasConcreteSubstance =
+    Boolean(source.calculationWorking) ||
+    /\d+(\.\d+)?\s*(%|bps|pp|cm|°f|°c|seats|million|billion|bcf|mt|votes|deputies)/i.test(
+      sourceBodyForRelevance,
+    );
+  const weakNeutralLive =
+    source.isLiveFetched && source.direction === "neutral" && !hasConcreteSubstance;
+
   let verdict: GatekeeperDecision["verdict"] = "BLOCK";
   if (hardBlocks.length === 0) {
-    if (totalScore >= approveThreshold) {
+    if (totalScore >= approveThreshold && !hedgeConflict && !weakNeutralLive) {
       verdict = "APPROVE";
-    } else if (totalScore >= reviewThreshold) {
+    } else if (
+      totalScore >= reviewThreshold ||
+      ((hedgeConflict || weakNeutralLive) && totalScore >= reviewThreshold - 5)
+    ) {
       verdict = "REVIEW";
     }
   }

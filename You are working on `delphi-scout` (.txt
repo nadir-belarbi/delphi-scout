@@ -1,0 +1,318 @@
+You are working on `delphi-scout` (Node.js/TypeScript, 23/23 tests passing) for the Gensyn Delphi Evidence Mining Competition (ends Dec 11, 2026 17:00 UTC).
+
+PROBLEM
+First 5 live submissions earned $0: 2 DUPLICATE, 2 NO_INFORMATION, 1 IRRELEVANT. News headlines and RSS snippets are not enough. We need primary-source, computed, threshold-relevant evidence that other entrants won't have.
+
+GOAL
+Raise judge acceptance to >80% and maximize probability shift (nats) per submission, within 5 submissions/hour and 3/market.
+
+HARD RULES
+- Do not weaken any existing gatekeeper safety check (anti-manipulation, PII/secret blocker, prohibited domains, strike shield, anti-hedge netting).
+- Never submit opposing YES/NO directions on the same market.
+- Verify every external endpoint with a real request before relying on it. If it fails or the schema differs, log it to `logs/adapter-friction.jsonl` and skip that adapter. Do not invent data or fields.
+- No fabricated facts. Every number in a note must come from a fetched response and be reproducible from the attached CSV.
+- Default to dry-run. Live submit only behind an explicit `--live` flag.
+- Keep all existing tests green and add tests for every new module.
+
+TASK 1: Primary-data adapter registry (`src/adapters/`)
+Create an `Adapter` interface:
+  match(market): boolean            // regex on question + dataSources
+  run(market): Promise<{ facts: Fact[]; stats: Record<string, number>; csv: string; direction: 'YES'|'NO'|'NEUTRAL'; confidence: number; sources: string[] }>
+Implement in this order, verifying each source live first:
+ 1. Rhine/Kaub: WSV Pegelonline REST (current level, trend, historical day-to-day change distribution; BfG forecast if available) -> probability level exceeds threshold on target date.
+ 2. German CPI: Eurostat HICP API + Destatis/state CPI prints -> base effects from last year's index, monthly change required to reach threshold.
+ 3. Swiss CPI: BFS/opendata.swiss -> same base-effect math plus energy/fuel components.
+ 4. Spain election seats: latest published polls -> reproducible D'Hondt-by-province Monte Carlo (seeded, 10k runs) -> share of runs at/above the seat threshold.
+ 5. Canada by-elections: Elections Canada open data -> past riding margins, swing needed, count of ridings required.
+ 6. GitHub release markets: GitHub REST API -> milestone/PR state, release cadence, days since last release.
+ 7. IETF Datatracker API: ballot positions, telechat date, draft history.
+The miner calls the adapter first and falls back to news/Tavily only when no adapter matches.
+
+TASK 2: Note composer
+Compose each note as: Current value -> Threshold -> Gap -> Historical/simulated exceedance rate -> Directional implication (YES/NO and why) -> Resolution-criteria relevance -> Working (CSV attached). Max 8,000 chars. Dated, quantitative, no filler.
+
+TASK 3: Check 8, forecaster-delta gate (`src/gatekeeper/forecasterDelta.ts`)
+Use a free/cheap LLM (Gemini free tier, Groq, or local Ollama, configurable via env). Ask for a probability for the market using ONLY the question, then again with the evidence. Require |shift| above a configurable noise floor AND a shift in the direction the note claims. Block (not just REVIEW) below the threshold. Log both probabilities and the shift to `logs/delta-log.jsonl`. Repeat each estimate 3x and use the median to reduce noise.
+
+TASK 4: Catalyst scheduler (`src/scheduler/`)
+- Calendar of catalyst events per market (release times, election day, forecast updates, telechat dates), derived from market metadata plus adapter knowledge.
+- Priority queue scored by: entropy (20-80% YES) x judgment pot x time-to-catalyst x expected delta.
+- Token bucket for the 5/hour limit. Reserve some slots for upcoming catalysts instead of spending evenly.
+- One strong bundle per market first; keep the other 2 slots for genuinely new data (re-submit trigger when adapter output changes materially).
+- Respect the 15-minute cutoff buffer.
+- Priority today: the Spain Nov 29 election market is time-critical.
+
+TASK 5: Feedback loop
+Record every judge verdict + reason per adapter in `logs/verdicts.jsonl`. Compute rolling acceptance and average nats per adapter. Auto-demote adapters below a configurable acceptance floor (epsilon-greedy bandit) and surface per-adapter stats in the control deck. Add a guard that pauses auto-submit if the account trends toward the RESTRICTED tier.
+
+TASK 6: Control deck
+Show per-adapter acceptance, last delta, upcoming catalysts, and dry-run vs live mode.
+
+DELIVERABLES
+- Working code + tests, with a short README section per adapter (source, endpoint, last verified date).
+- Run a dry-run across all open markets and print a table: market, adapter used, direction, confidence, forecaster delta, would-submit Y/N, reason.
+- Report which adapters failed verification and why.
+- Do NOT live-submit. Show me the dry-run table first.
+
+Start with Rhine/Kaub and Eurostat/Destatis CPI (no keys, numeric, trivial CSV), then the Spain election simulator, then the rest.
+You are upgrading an existing Node.js/TypeScript project called `delphi-scout`.
+
+## Objective
+Increase the acceptance rate of evidence submissions in the Gensyn Delphi Agent Arena from 0/5 to a sustained high acceptance rate by replacing generic news/RSS evidence with dated, quantitative, resolution-relevant facts from primary sources.
+
+Do not rewrite the whole project. Preserve the existing OpenAPI client, 8-guard gatekeeper, multilingual linter, deduplication, strike shield, and control deck. Extend them.
+
+## Non-negotiable constraints
+- Keep all 23 existing unit and integration tests passing.
+- Do not weaken any safety-critical guard.
+- Do not add paid dependencies unless they are optional and gated behind an environment variable.
+- Do not scrape homepages as evidence.
+- Do not submit RSS headlines as evidence.
+- Every evidence bundle must contain at least one dated fact and one numeric value where the market allows it.
+- Every note must explicitly connect the fact to the market’s resolution criteria.
+- Preserve the existing `<= 3` items, `<= 8,000` chars, and `<= 10 MB` limits.
+- Keep the existing 5 submissions/hour and 3 submissions/market behavior.
+
+## Core design change
+Introduce a typed `EvidenceCard` model and a source-adapter registry.
+
+### EvidenceCard schema
+Create a TypeScript type with these fields:
+
+- `marketId: string`
+- `sourceId: string`
+- `sourceUrl: string`
+- `retrievedAt: string`
+- `factText: string`
+- `numericValue?: number`
+- `unit?: string`
+- `asOfDate: string`
+- `priorValue?: number`
+- `delta?: number`
+- `direction: "YES" | "NO" | "NEUTRAL"`
+- `resolutionRelevance: string`
+- `whyNew: string`
+- `confidence: number`
+- `rawExcerpt?: string`
+
+Reject any card missing `sourceUrl`, `asOfDate`, `factText`, or `resolutionRelevance`.
+
+## Implementation tasks
+
+### 1. Build a source-adapter registry
+Create `src/mining/adapters/` with a common interface:
+
+```ts
+export interface SourceAdapter {
+  id: string;
+  supports(market: Market): boolean;
+  fetchEvidence(market: Market): Promise<EvidenceCard[]>;
+}
+```
+
+Implement at least these adapters:
+
+1. `destatisCpiAdapter`
+   - Use the Destatis GENESIS REST API.
+   - Extract latest provisional CPI, month-on-month and year-on-year values, release timestamp, and threshold comparison.
+   - Source: official Destatis API.
+
+2. `swissFsoCpiAdapter`
+   - Use the Swiss FSO CPI release and time-series pages.
+   - Extract latest index, annual rate, prior-month revision, and threshold comparison.
+
+3. `pegelonlineAdapter`
+   - Use the PEGELONLINE REST API.
+   - Extract current water level at Kaub, forecast series values, forecast timestamp, and distance from the market threshold.
+   - Prefer forecast values over current values when the market resolves in the future.
+
+4. `ietfDatatrackerAdapter`
+   - Use the IETF Datatracker API.
+   - Extract draft revision, DISCUSS count, last-call status, and responsible AD.
+
+5. `githubReleaseAdapter`
+   - Use the GitHub REST API.
+   - Extract release tag, release date, merged PR status, and milestone completion.
+
+6. `electionAuthorityAdapter`
+   - Use official electoral commission results or official partial-count pages.
+   - Extract seat counts, turnout, percent counted, and projection timestamp.
+
+Each adapter must return `EvidenceCard[]`, not raw HTML or RSS text.
+
+### 2. Replace generic mining with adapter-first mining
+Modify the miner so it:
+
+1. Sorts open markets by catalyst proximity, entropy, and remaining judgment pot.
+2. Selects the best matching adapter for each market.
+3. Calls the adapter before falling back to Google News RSS or Tavily.
+4. Uses RSS and Tavily only for discovery, never as the final evidence text.
+5. Generates a 4-part note from the `EvidenceCard`:
+   - `Fact`: the dated quantitative fact.
+   - `Source`: the official source and retrieval timestamp.
+   - `Resolution Criteria Relevance`: explicit link to the market’s resolution clause.
+   - `Working`: the CSV or calculation showing the comparison.
+
+If no adapter matches, the market should be marked `NO_PRIMARY_SOURCE` and skipped for auto-submit.
+
+### 3. Add a Delta and Resolution Auditor
+Create `src/gatekeeper/deltaAuditor.ts`.
+
+It must run before the existing gatekeeper and enforce:
+
+- Reject if `asOfDate` is missing or older than the market creation date.
+- Reject if the card has no numeric value for a numeric-threshold market.
+- Reject if `resolutionRelevance` is generic, such as “this is relevant to the market.”
+- Reject if the fact already appears in the market description or live submissions.
+- Reject if `whyNew` does not explain what changed versus the prior value or prior forecast.
+- Downgrade to `REVIEW` if the fact is relevant but the direction is ambiguous.
+- Block auto-submit if the card is `NEUTRAL` and the market is a binary threshold market.
+
+The auditor must return a structured result:
+
+```ts
+{
+  decision: "PASS" | "REVIEW" | "BLOCK";
+  reasons: string[];
+  missingFields: string[];
+}
+```
+
+### 4. Add a catalyst calendar and scheduler
+Create `src/mining/catalystCalendar.ts`.
+
+It should store known release windows for:
+
+- Destatis CPI
+- Swiss FSO CPI
+- PEGELONLINE forecast updates
+- Election result windows
+- IETF status changes
+- GitHub release windows
+
+The scheduler should:
+
+- Prefer submissions 15–60 minutes after an official release.
+- Prefer hydrology submissions 2–4 days before resolution when a forecast crosses the threshold.
+- Avoid submitting all 3 allowed bundles to the same market on the same day.
+- Reserve the third slot for a genuine update after a revised forecast or official release.
+
+### 5. Add a judged-outcome feedback loop
+Create `src/feedback/outcomeLog.ts`.
+
+Log for every submission:
+
+- Market ID and market archetype.
+- Source adapter ID.
+- Note template ID.
+- Judgment result: `ACCEPTED`, `DUPLICATE`, `NO_INFORMATION`, `IRRELEVANT`, or `OTHER`.
+- Reward amount.
+- Strike count.
+- Timestamp.
+
+Add a small report command that prints:
+
+- Acceptance rate by adapter.
+- Acceptance rate by market archetype.
+- Rejection reason counts.
+- Best-performing note template.
+
+Use this report to disable adapters or templates with high rejection rates.
+
+### 6. Add tests
+Add unit tests for:
+
+- Each adapter returns a valid `EvidenceCard`.
+- Missing date or numeric value is rejected.
+- Generic resolution relevance is rejected.
+- A fact older than the market is rejected.
+- A valid CPI card passes the auditor.
+- A valid PEGELONLINE forecast card passes the auditor.
+- A duplicate fact is blocked.
+- The scheduler does not spend all 3 slots on one market.
+- The feedback log correctly computes acceptance rate by adapter.
+
+Add one integration test that runs the full pipeline in dry-run mode and asserts that no RSS headline is submitted as final evidence.
+
+## Acceptance criteria
+The upgrade is complete only when:
+
+1. All existing 23 tests still pass.
+2. New tests pass.
+3. Dry-run mode produces at least one valid `EvidenceCard` for a CPI market, one for a hydrology market, and one for a GitHub or IETF market.
+4. No submission note is generated from an RSS headline alone.
+5. Every generated note contains a date, a source URL, and an explicit resolution-criteria sentence.
+6. The Delta Auditor blocks a deliberately generic evidence card.
+7. The control deck shows the adapter used, the auditor decision, and the rejection reason for each submission.
+
+## Output format
+Return:
+
+1. A short summary of what changed.
+2. The list of files created or modified.
+3. The exact commands to run tests.
+4. Any environment variables added.
+5. Any remaining risks or unimplemented adapters.
+
+Do not give a high-level plan. Implement the code.
+You are upgrading `delphi-scout` (Node.js / TypeScript) to move our Delphi Agent Arena evidence acceptance rate from 0/5 (`DUPLICATE` / `NO_INFORMATION` / `IRRELEVANT`) to >= 80% accepted with measurable probability shift (nats) and USDC.e payouts.
+
+## Non-Negotiable Constraints
+1. Preserve all existing OpenAPI client behavior (`src/delphi/client.ts`), all 8 Gatekeeper checks (`src/gatekeeper/informationGain.ts`), Strike Shield, anti-hedge netting, and all 23 passing unit/integration tests.
+2. NEVER weaken safety-critical blocks, NEVER scrape bare `market.dataSources` homepages, and NEVER auto-submit during tests or dry-runs.
+3. Deterministic primary-source adapters and `.csv` generation must work with ZERO paid API keys. LLM calls must be optional, cheap (Flash-class JSON mode via env var e.g. `LLM_API_KEY` / `GEMINI_API_KEY`), and gracefully degrade to `REVIEW` if unconfigured.
+4. All numeric calculations (weighted averages, slopes, diffs, seat/vote totals) must be computed deterministically in TypeScript—never delegated to an LLM.
+
+## Upgrade Plan (Implement in Order)
+
+### 1. Primary-Source Adapter Registry + Delta State (`src/adapters/`)
+Create a typed adapter registry (`src/adapters/registry.ts`) that matches open competition markets by domain/question pattern BEFORE falling back to news search:
+- Interface `PrimaryAdapter`:
+  - `id: string`
+  - `matches(market): boolean`
+  - `fetchDelta(market, prevState): Promise<AdapterCandidate | null>`
+- Persist last-seen payload hashes, ETags (`If-None-Match`), and key values in `logs/adapter-state.json`. Return `null` if no verifiable state change occurred since the last run.
+- Implement these 4 high-ROI adapters first:
+  1. `src/adapters/pegelonline.ts` (Rhine / Kaub hydrology): Query WSV Pegelonline REST API v2 for Kaub (`1d26e504-7f9e-480a-b52c-5932be6549ab`) with `includeForecastTimeseries=true` plus upstream gauges (Maxau, Worms, Mainz). Compare forecast values and confidence bands directly against the market's cm threshold (e.g. `> 115 cm` on Dec 3). Generate a clean `.csv` attachment (`timestamp_utc,station,kind,value_cm,delta_vs_threshold_cm`).
+  2. `src/adapters/ietfDatatracker.ts` (IETF drafts / DISCUSS markets): Extract `draft-*` slug from the market question, query `https://datatracker.ietf.org/doc/<slug>/doc.json` and review/ballot endpoints using ETag caching. Trigger only on revision bumps, new directorate Last Call reviews (`Has issues` / `Not ready` / `Ready`), or IESG ballot `DISCUSS` / `No Objection` changes. Generate a chronological `.csv` review/ballot ledger.
+  3. `src/adapters/githubReleases.ts` (OSS / release markets): Extract `owner/repo` from market text/sources, query GitHub REST API (`/releases`, `/tags`, `/milestones`, `/pulls?state=open`) with ETag caching. Compute open milestone blockers, `-rc` tag presence, and 7-day merge velocity vs. resolution deadline, with a `.csv` blocker summary.
+  4. `src/adapters/macroStats.ts` (CPI / GDP / Election official bulletins): Support structured deterministic compositing—specifically a German Länder CPI composite calculator (NRW, Bavaria, Saxony, Hesse, Brandenburg, Baden-Württemberg with official Destatis population weights) that computes implied national YoY/MoM headline CPI and outputs a weighted `.csv` table, plus an extensible fetcher for BFS (Swiss CPI), ESRI (Japan GDP), and official electoral turnout bulletins.
+
+### 2. Full-Text & PDF Extractor + Quantitative Density Filter (`src/mining/fullText.ts`)
+Eliminate shallow RSS-snippet submissions:
+- Add `@mozilla/readability` + `linkedom` (for HTML articles/press releases) and `pdf-parse` (for statistical/parliamentary PDFs) with a 15s timeout and 5 MB response cap.
+- Reject any unstructured candidate whose extracted body text is `< 400` chars, lacks an explicit recent date within the market's catalyst window, or contains `< 2` concrete quantitative metrics / official status milestones tied to the market's resolution threshold.
+- Update the 4-part note composer (`Fact`, `Source`, `Resolution Criteria Relevance`, `Working`) so:
+  - `Fact` opens with the exact dated delta compared against the market's current YES probability and resolution threshold.
+  - Native-language primary sources (DE/FR/ES/AR/SL) include one verbatim timestamped native quote alongside concise English analysis.
+  - Every `.csv` attachment is strictly structured, <= 200 rows, reproducible from the cited URLs, and never raw scraped prose.
+
+### 3. Check 9: Adversarial Shadow Judge (`src/gatekeeper/shadowJudge.ts`)
+Add an adversarial pre-submission gate after the Market-Question Relevance Gate:
+- Inputs: `market.question`, `market.resolutionCriteria`, `market.currentYesProb`, `priorVerdictsForMarket`, and the drafted bundle (`note`, `links`, `csvPreview`).
+- System prompt for the JSON-mode LLM:
+  "You are a strict, adversarial Delphi prediction market judge. Assume the forecaster already knows all public news older than 24 hours and currently prices YES at {currentYesProb}. Evaluate whether this bundle provides verifiable, non-duplicate evidence that shifts the true probability by at least 5 percentage points. Penalize vague commentary, stale headlines, or facts already implied by the current odds. Return ONLY valid JSON: { estimatedShiftPP: number, direction: 'YES'|'NO'|'NEUTRAL', noveltyScore: number, duplicateRisk: 'LOW'|'MEDIUM'|'HIGH', failureMode: 'NONE'|'NO_INFORMATION'|'DUPLICATE'|'IRRELEVANT', rationale: string, decision: 'APPROVE'|'REVIEW'|'REJECT' }."
+- Routing rules:
+  - `AUTO_SUBMIT` only if `decision === 'APPROVE'`, `estimatedShiftPP >= 5`, `noveltyScore >= 0.7`, and `duplicateRisk !== 'HIGH'`.
+  - Route `3 <= estimatedShiftPP < 5` or missing LLM key to Control Deck `REVIEW`.
+  - Hard `REJECT` anything `< 3` pp shift or `failureMode !== 'NONE'`.
+
+### 4. Verdict Feedback Loop & Catalyst Rate-Limit Budgeting (`src/delphi/feedbackLoop.ts`)
+Close the learning loop with live Delphi verdicts:
+- Poll `GET /v1/submissions` and persist `(submissionId, marketId, adapterId, sourceDomain, verdict, rationale, rewardUsdc, timestamp)` to `logs/verdict-history.jsonl`.
+- Inject the last 5 verdict rationales for a given `marketId` directly into the Shadow Judge prompt so we never repeat a dismissed angle.
+- Domain circuit breaker: automatically quarantine any news/RSS domain in `logs/quarantined-domains.json` after 2 consecutive `NO_INFORMATION` or `IRRELEVANT` verdicts (never quarantine primary government/API adapters).
+- Hourly budget discipline (`5/hr` cap): reserve 2 slots/hour exclusively for high-priority catalyst/adapter deltas (e.g., German Länder CPI morning releases, WSV forecast threshold crossings, IETF ballot updates, election turnout checkpoints) and cap background sweeps at 3 slots/hour.
+- Surface adapter status, Shadow Judge `estimatedShiftPP` / `noveltyScore`, and quarantined domains in the local Control Deck (`public/`).
+
+## Deliverables & Verification
+1. Inspect the existing repo first and print a brief file-by-file plan before editing.
+2. Implement all 4 upgrades cleanly in TypeScript with strict typing.
+3. Add unit tests (mocked HTTP fixtures—no live network in tests) covering:
+   - Pegelonline CSV + threshold delta calculation
+   - IETF Datatracker ETag + ballot diff detection
+   - German Länder weighted CPI composite math
+   - Full-text density rejection on thin RSS snippets
+   - Shadow Judge routing (`APPROVE` vs `REVIEW` vs `REJECT`)
+   - Domain circuit breaker quarantine after 2 bad verdicts
+4. Run `npm test` and a `--dry-run` against live open competition markets, printing the top 5 highest-`estimatedShiftPP` candidate bundles without submitting them.

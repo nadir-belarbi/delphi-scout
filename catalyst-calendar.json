@@ -1,0 +1,124 @@
+{
+  "version": "2026-11-29-v2.1",
+  "notes": "Audit-hardened catalyst calendar with widened [T-2m, T+30m] windows, verified release times (Thu USDM, Thu Dec 3 & Dec 10 EIA, Mon Nov 30 German Laender, widened BCB & OpenF1, FIDE playing-day poller).",
+  "events": [
+    {
+      "id": "german-laender-cpi-nov30",
+      "label": "German 6 Laender Nov CPI Pre-Release Prints (4h before Destatis flash)",
+      "adapterIds": ["eurostat-ecb-cpi-base-effect"],
+      "recurrence": "once",
+      "triggerUtc": "2026-11-30T09:00:00Z",
+      "windowBeforeSec": 120,
+      "windowAfterSec": 2100
+    },
+    {
+      "id": "rhine-wsv-daily",
+      "label": "WSV Pegelonline Rhine/Kaub 07:00 CET Forecast Refresh",
+      "adapterIds": ["pegelonline-rhine-kaub"],
+      "recurrence": "daily",
+      "utcHour": 6,
+      "utcMinute": 0,
+      "windowBeforeSec": 120,
+      "windowAfterSec": 1800,
+      "activeUntilUtc": "2026-12-02T12:00:00Z"
+    },
+    {
+      "id": "nyc-ensemble-00z",
+      "label": "NWS + Open-Meteo ECMWF/GFS 00Z Model Availability (Central Park <=7d lead)",
+      "adapterIds": ["nws-central-park-nyc"],
+      "recurrence": "daily",
+      "utcHour": 6,
+      "utcMinute": 15,
+      "windowBeforeSec": 120,
+      "windowAfterSec": 1800,
+      "activeUntilUtc": "2026-12-09T05:00:00Z"
+    },
+    {
+      "id": "nyc-ensemble-12z",
+      "label": "NWS + Open-Meteo ECMWF/GFS 12Z Model Availability (Central Park <=7d lead)",
+      "adapterIds": ["nws-central-park-nyc"],
+      "recurrence": "daily",
+      "utcHour": 18,
+      "utcMinute": 15,
+      "windowBeforeSec": 120,
+      "windowAfterSec": 1800,
+      "activeUntilUtc": "2026-12-09T05:00:00Z"
+    },
+    {
+      "id": "bcb-focus-mon-nov30",
+      "label": "Brazil BCB Focus Weekly IPCA Consensus Bulletin (Mon Nov 30, widened for OData cache)",
+      "adapterIds": ["bcb-focus-ipca"],
+      "recurrence": "once",
+      "triggerUtc": "2026-11-30T11:25:00Z",
+      "windowBeforeSec": 120,
+      "windowAfterSec": 1800
+    },
+    {
+      "id": "bcb-focus-mon-dec07",
+      "label": "Brazil BCB Focus Weekly IPCA Consensus Bulletin (Mon Dec 7, widened for OData cache)",
+      "adapterIds": ["bcb-focus-ipca"],
+      "recurrence": "once",
+      "triggerUtc": "2026-12-07T11:25:00Z",
+      "windowBeforeSec": 120,
+      "windowAfterSec": 1800
+    },
+    {
+      "id": "usdm-oklahoma-thu-dec03",
+      "label": "USDM Oklahoma Drought Map Valid Dec 1 Official Release (Thu 8:30 AM ET)",
+      "adapterIds": ["usdm-state-drought"],
+      "recurrence": "once",
+      "triggerUtc": "2026-12-03T13:30:00Z",
+      "windowBeforeSec": 120,
+      "windowAfterSec": 1800
+    },
+    {
+      "id": "eia-natgas-thu-dec03-baseline",
+      "label": "EIA Weekly NatGas Storage — Nov 27 Week Baseline Update (Thu Dec 3 10:30 AM ET)",
+      "adapterIds": ["eia-natgas-storage"],
+      "recurrence": "once",
+      "triggerUtc": "2026-12-03T15:30:00Z",
+      "windowBeforeSec": 120,
+      "windowAfterSec": 1800
+    },
+    {
+      "id": "eia-natgas-thu-dec10-target",
+      "label": "EIA Weekly NatGas Storage — Target Week Ending Dec 4 Release (Thu Dec 10 10:30 AM ET)",
+      "adapterIds": ["eia-natgas-storage"],
+      "recurrence": "once",
+      "triggerUtc": "2026-12-10T15:30:00Z",
+      "windowBeforeSec": 120,
+      "windowAfterSec": 1800
+    },
+    {
+      "id": "openf1-abudhabi-quali-dec05",
+      "label": "OpenF1 Abu Dhabi GP Post-Qualifying Free-Tier Unlock Window (Sat Dec 5)",
+      "adapterIds": ["openf1-abudhabi"],
+      "recurrence": "once",
+      "triggerUtc": "2026-12-05T15:00:00Z",
+      "windowBeforeSec": 120,
+      "windowAfterSec": 2400
+    },
+    {
+      "id": "fide-wc-playing-days",
+      "label": "FIDE World Championship Playing-Day Continuous Poller (16:30-20:30 UTC, skips rest days)",
+      "adapterIds": ["fide-wc-live"],
+      "recurrence": "dates",
+      "datesUtc": [
+        "2026-11-29",
+        "2026-11-30",
+        "2026-12-02",
+        "2026-12-03",
+        "2026-12-04",
+        "2026-12-06",
+        "2026-12-07",
+        "2026-12-08",
+        "2026-12-10",
+        "2026-12-11"
+      ],
+      "utcHour": 16,
+      "utcMinute": 30,
+      "windowBeforeSec": 120,
+      "windowAfterSec": 14400
+    }
+  ]
+}
