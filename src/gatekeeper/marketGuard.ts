@@ -2,9 +2,11 @@ import { isValidEthAddress } from "../config.js";
 import type {
   CompetitionMarket,
   EntryState,
+  EvidenceCandidate,
   EvidenceDirection,
   EvidenceLimits,
   EvidenceLogEntry,
+  ScoutMode,
   Submission,
 } from "../types.js";
 import { computeTokenOverlap, normalizeUrl } from "./informationGain.js";
@@ -314,4 +316,237 @@ export function validateWalletBinding(
     };
   }
   return { valid: true, delphiWallet: d, dorahacksWallet: h };
+}
+
+export interface DryRunCandidateEvaluation {
+  candidateId: string;
+  marketAddress: string;
+  marketQuestion: string;
+  adapterId: string;
+  direction: EvidenceDirection;
+  gatekeeperVerdict: EvidenceCandidate["gatekeeper"]["verdict"];
+  gatekeeperScore: number;
+  wouldSubmit: boolean;
+  guardViolations: MarketGuardViolation[];
+  reason: string;
+}
+
+export interface DryRunCycleReport {
+  dryRun: true;
+  mode: ScoutMode;
+  modeLabel: string;
+  walletValid: boolean;
+  liveSubmissionsSent: 0;
+  marketsScanned: number;
+  candidatesDiscovered: number;
+  eligibleCount: number;
+  blockedByMarketGuardCount: number;
+  currentDiversity: MarketDiversityStatus;
+  projectedDiversity: MarketDiversityStatus;
+  meetsDiversityTarget: boolean;
+  remainingMarketsNeeded: number;
+  evaluations: DryRunCandidateEvaluation[];
+}
+
+export interface DryRunCycleDeps {
+  mode: ScoutMode;
+  walletAddress: string;
+  runScoutSweep: (opts: {
+    autoSubmit: boolean;
+    maxPerMarket?: number;
+    maxMarkets?: number;
+  }) => Promise<{
+    marketsScanned: number;
+    candidatesDiscovered: number;
+    submittedCount: number;
+  }>;
+  listMarkets: () => Promise<CompetitionMarket[]>;
+  listSubmissions: () => Promise<Submission[]>;
+  getLimits: () => Promise<EvidenceLimits | null>;
+  getCandidates: () => EvidenceCandidate[];
+  getLocalLogEntries: () => EvidenceLogEntry[];
+}
+
+/**
+ * Executes 1 full evidence mining + MarketGuard evaluation cycle with ZERO live spend
+ * and reports market diversity status (>=3 distinct competition markets).
+ */
+export async function runDryRunCoverageCycle(
+  deps: DryRunCycleDeps,
+  opts?: { maxPerMarket?: number; maxMarkets?: number },
+): Promise<DryRunCycleReport> {
+  const sweep = await deps.runScoutSweep({
+    autoSubmit: false,
+    maxPerMarket: opts?.maxPerMarket ?? 2,
+    maxMarkets: opts?.maxMarkets ?? 15,
+  });
+  if (sweep.submittedCount !== 0) {
+    throw new Error("Dry-run safety invariant violated: submittedCount must be 0.");
+  }
+
+  const [markets, existingSubmissions, limits] = await Promise.all([
+    deps.listMarkets(),
+    deps.listSubmissions(),
+    deps.getLimits().catch(() => null),
+  ]);
+  const localLogEntries = deps.getLocalLogEntries();
+  const candidates = [...deps.getCandidates()];
+  const currentDiversity = computeMarketDiversity({ markets, existingSubmissions });
+
+  if (!currentDiversity.meetsDistinctMarkets) {
+    const uncoveredSet = new Set(currentDiversity.uncoveredCompetitionMarkets);
+    candidates.sort((a, b) => {
+      const aUncovered = uncoveredSet.has(a.marketAddress.toLowerCase()) ? 1 : 0;
+      const bUncovered = uncoveredSet.has(b.marketAddress.toLowerCase()) ? 1 : 0;
+      if (aUncovered !== bUncovered) return bUncovered - aUncovered;
+      return b.gatekeeper.totalScore - a.gatekeeper.totalScore;
+    });
+  } else {
+    candidates.sort((a, b) => b.gatekeeper.totalScore - a.gatekeeper.totalScore);
+  }
+
+  const simulatedSubmissions: Submission[] = [...existingSubmissions];
+  const simulatedLocalLogs: EvidenceLogEntry[] = [...localLogEntries];
+  const evaluations: DryRunCandidateEvaluation[] = [];
+
+  let eligibleCount = 0;
+  let blockedByMarketGuardCount = 0;
+
+  for (const cand of candidates) {
+    const guard = evaluateMarketGuard({
+      marketAddress: cand.marketAddress,
+      direction: cand.direction,
+      note: cand.composedNote,
+      links: cand.links,
+      markets,
+      existingSubmissions: simulatedSubmissions,
+      localLogEntries: simulatedLocalLogs,
+      limits,
+    });
+
+    const adapterAllowed =
+      deps.mode === "demo" ||
+      (cand.adapterId !== "rss-discovery-only" && cand.adapterId !== "tavily-discovery");
+    const gateApproved =
+      cand.gatekeeper.verdict === "APPROVE" && cand.gatekeeper.hardBlocks.length === 0;
+    const wouldSubmit = gateApproved && adapterAllowed && guard.allowed;
+
+    if (!guard.allowed && gateApproved && adapterAllowed) {
+      blockedByMarketGuardCount += 1;
+    }
+
+    let reason = "READY (dry-run simulated accept)";
+    if (!gateApproved) {
+      reason = cand.gatekeeper.hardBlocks[0] ?? `Gatekeeper ${cand.gatekeeper.verdict} (${cand.gatekeeper.totalScore}/100)`;
+    } else if (!adapterAllowed) {
+      reason = `Discovery-only adapter (${cand.adapterId ?? "unknown"}) blocked from live auto-submit`;
+    } else if (!guard.allowed) {
+      reason = guard.reasons[0] ?? guard.violations.join(", ");
+    }
+
+    if (wouldSubmit) {
+      eligibleCount += 1;
+      const simId = `dryrun-sim-${cand.id}`;
+      simulatedSubmissions.push({
+        id: simId,
+        createdAt: new Date().toISOString(),
+        agentId: "dry-run-simulator",
+        note: cand.composedNote,
+        links: cand.links,
+        files: [],
+        status: "judged",
+        markets: [
+          {
+            marketAddress: cand.marketAddress,
+            status: "accepted",
+            verdict: "Accepted",
+            reason: "Dry-run projection",
+            bounty: null,
+            settlementUpTo: null,
+          },
+        ],
+      });
+      simulatedLocalLogs.push({
+        at: new Date().toISOString(),
+        kind: "submit",
+        mode: deps.mode,
+        agentId: "dry-run-simulator",
+        marketAddress: cand.marketAddress,
+        direction: cand.direction,
+        note: cand.composedNote,
+        links: cand.links,
+        id: simId,
+        status: "judged",
+        verdict: "Accepted",
+      });
+    }
+
+    evaluations.push({
+      candidateId: cand.id,
+      marketAddress: cand.marketAddress,
+      marketQuestion: cand.marketQuestion,
+      adapterId: cand.adapterId ?? "unknown",
+      direction: cand.direction,
+      gatekeeperVerdict: cand.gatekeeper.verdict,
+      gatekeeperScore: cand.gatekeeper.totalScore,
+      wouldSubmit,
+      guardViolations: guard.violations,
+      reason,
+    });
+  }
+
+  const projectedDiversity = computeMarketDiversity({
+    markets,
+    existingSubmissions: simulatedSubmissions,
+  });
+  const remainingMarketsNeeded = Math.max(
+    0,
+    MIN_DISTINCT_MARKETS - projectedDiversity.distinctMarketsCount,
+  );
+
+  return {
+    dryRun: true,
+    mode: deps.mode,
+    modeLabel:
+      deps.mode === "demo"
+        ? "Demo Mode (Zero-Key Dry-Run)"
+        : "Live Mode (Read-Only Dry-Run)",
+    walletValid: Boolean(deps.walletAddress && isValidEthAddress(deps.walletAddress)),
+    liveSubmissionsSent: 0,
+    marketsScanned: sweep.marketsScanned,
+    candidatesDiscovered: sweep.candidatesDiscovered,
+    eligibleCount,
+    blockedByMarketGuardCount,
+    currentDiversity,
+    projectedDiversity,
+    meetsDiversityTarget: projectedDiversity.meetsDistinctMarkets,
+    remainingMarketsNeeded,
+    evaluations,
+  };
+}
+
+/**
+ * Formats a secret-free dry-run report highlighting zero live spend and >=3 market diversity.
+ */
+export function formatDryRunReport(report: DryRunCycleReport): string {
+  const targetBadge = report.meetsDiversityTarget ? "PASS" : "FAIL";
+  const lines = [
+    `=== DELPHI EVIDENCE SCOUT — ZERO LIVE SPEND DRY-RUN ===`,
+    `Mode: ${report.modeLabel} | Live Submissions Sent: ${report.liveSubmissionsSent} | Wallet Valid: ${report.walletValid ? "YES" : "NO (Demo/Unset)"}`,
+    `Markets Scanned: ${report.marketsScanned} | Candidates Discovered: ${report.candidatesDiscovered} | Eligible: ${report.eligibleCount} | Guard-Blocked: ${report.blockedByMarketGuardCount}`,
+    `Current Diversity:   ${report.currentDiversity.distinctMarketsCount}/${report.currentDiversity.requiredMarketsCount} distinct markets (${report.currentDiversity.judgedNonManipulationCount}/${report.currentDiversity.requiredJudgedCount} judged)`,
+    `Projected Diversity: ${report.projectedDiversity.distinctMarketsCount}/${report.projectedDiversity.requiredMarketsCount} distinct markets (${report.projectedDiversity.judgedNonManipulationCount}/${report.projectedDiversity.requiredJudgedCount} judged) | Target >=3 Markets: ${targetBadge} (Remaining Needed: ${report.remainingMarketsNeeded})`,
+  ];
+
+  if (report.evaluations.length > 0) {
+    lines.push("", "Top Candidate Decisions:");
+    for (const ev of report.evaluations.slice(0, 10)) {
+      const status = ev.wouldSubmit ? "WOULD_SUBMIT" : "SKIPPED";
+      const guards = ev.guardViolations.length > 0 ? ` [${ev.guardViolations.join(",")}]` : "";
+      lines.push(
+        `- [${status}] (${ev.adapterId} | ${ev.direction.toUpperCase()} | ${ev.gatekeeperVerdict} ${ev.gatekeeperScore})${guards} ${ev.marketQuestion.slice(0, 60)} -> ${ev.reason}`,
+      );
+    }
+  }
+  return lines.join("\n");
 }
