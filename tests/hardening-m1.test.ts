@@ -34,16 +34,19 @@ describe("M1 — SdkFindingsLogger & DelphiScoutClient Telemetry", () => {
     const logPath = path.join(dir, "nested", "sdk-findings.jsonl");
     const logger = new SdkFindingsLogger(logPath);
 
-    const res = logger.log({
-      timestamp: "2026-12-01T09:00:00.000Z",
-      marketId: "0x1111111111111111111111111111111111111111",
-      endpoint: "/submissions",
-      httpStatus: 202,
-      requestId: "req-abc-123",
-      latencyMs: 142.7,
-      error:
-        "Authorization: Bearer super_secret_token_1234567890 dlph_live_secret_999999999 sk-proj_abcdef1234567890123456 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    });
+    const res = logger.log(
+      {
+        timestamp: "2026-12-01T09:00:00.000Z",
+        marketId: "0x1111111111111111111111111111111111111111",
+        endpoint: "/submissions",
+        httpStatus: 202,
+        requestId: "req-abc-123",
+        latencyMs: 142.7,
+        error:
+          "Authorization: Bearer abc+/=secretToken123 custom_api_secret_987654 dlph_live_secret_999999999 sk-proj_abcdef1234567890123456 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      },
+      ["custom_api_secret_987654"],
+    );
 
     assert.equal(res.written, true);
     assert.equal(res.record.timestamp, "2026-12-01T09:00:00.000Z");
@@ -55,7 +58,8 @@ describe("M1 — SdkFindingsLogger & DelphiScoutClient Telemetry", () => {
     assert.equal(res.record.rateLimitError, null);
     assert.equal(res.record.schemaError, null);
     assert.ok(res.record.error);
-    assert.ok(!res.record.error.includes("super_secret_token_1234567890"));
+    assert.ok(!res.record.error.includes("abc+/=secretToken123"));
+    assert.ok(!res.record.error.includes("custom_api_secret_987654"));
     assert.ok(!res.record.error.includes("dlph_live_secret_999999999"));
     assert.ok(!res.record.error.includes("sk-proj_abcdef1234567890123456"));
     assert.ok(!res.record.error.includes("0123456789abcdef0123456789abcdef"));
@@ -215,6 +219,8 @@ describe("M1 — SdkFindingsLogger & DelphiScoutClient Telemetry", () => {
 
     const rawFile = readFileSync(findingsPath, "utf8");
     assert.ok(!rawFile.includes(apiKey));
+    const rawFriction = readFileSync(path.join(dir, "friction.jsonl"), "utf8");
+    assert.ok(!rawFriction.includes(apiKey));
 
     const records = sdkFindings.readAll();
     assert.equal(records.length, 4);
@@ -231,7 +237,7 @@ describe("M1 — SdkFindingsLogger & DelphiScoutClient Telemetry", () => {
 
     assert.equal(records[2]?.httpStatus, 503);
     assert.equal(records[2]?.marketId, marketId);
-    assert.equal(records[2]?.schemaError, "non_json_error_response");
+    assert.ok(records[2]?.schemaError?.startsWith("non_json_error_response"));
 
     assert.equal(records[3]?.httpStatus, 200);
     assert.equal(records[3]?.endpoint, "/limits");
@@ -473,8 +479,29 @@ describe("M1 — Market Guardrails (<=3/market, >=3 markets, stance lock, wallet
     assert.equal(diversity.meetsDistinctMarkets, true);
     assert.equal(diversity.isQualified, true);
 
-    const logEntries: EvidenceLogEntry[] = [];
-    void logEntries;
+    const localEntries: EvidenceLogEntry[] = [
+      {
+        at: "2026-12-01T08:30:00Z",
+        kind: "submit",
+        mode: "live",
+        agentId: "trilingual-evidence-scout",
+        marketAddress: m1.address,
+        direction: "yes",
+        note: "Local prior YES submission.",
+        links: ["https://example.gov/local-1"],
+      },
+    ];
+    const localStanceCheck = evaluateMarketGuard({
+      marketAddress: m1.address,
+      direction: "no",
+      note: "Opposing NO attempt against local log.",
+      links: ["https://example.gov/local-2"],
+      markets: [m1, m2, m3, m4],
+      existingSubmissions: [],
+      localLogEntries: localEntries,
+    });
+    assert.equal(localStanceCheck.allowed, false);
+    assert.ok(localStanceCheck.violations.includes("STANCE_CONFLICT"));
 
     const validBind = validateWalletBinding(
       "0xAbCdEf0123456789012345678901234567890001",
@@ -491,5 +518,197 @@ describe("M1 — Market Guardrails (<=3/market, >=3 markets, stance lock, wallet
 
     const invalidFormat = validateWalletBinding("not-a-wallet", "0x2222222222222222222222222222222222222222");
     assert.equal(invalidFormat.valid, false);
+  });
+});
+
+describe("M3 — Adversarial Audit Regression Guards", () => {
+  it("enforces evaluateMarketGuard inside live DelphiScoutClient.submitEvidence without calling fetch on blocked attempts", async () => {
+    const dir = makeTempDir();
+    const sdkFindings = new SdkFindingsLogger(path.join(dir, "sdk-findings.jsonl"));
+    const friction = new FrictionLogger(path.join(dir, "friction.jsonl"));
+    const marketId = "0x1111111111111111111111111111111111111111";
+
+    let fetchCount = 0;
+    const mockFetch: typeof fetch = async () => {
+      fetchCount += 1;
+      return new Response(
+        JSON.stringify({
+          id: `sub-live-${fetchCount}`,
+          createdAt: "2026-12-01T09:10:00Z",
+          agentId: "trilingual-evidence-scout",
+          note: "ok",
+          links: [],
+          files: [],
+          status: "queued",
+          markets: [],
+        }),
+        { status: 202, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const client = new DelphiScoutClient(
+      new ConfigStore({ DELPHI_SCOUT_MODE: "live", DELPHI_API_ACCESS_KEY: "dlph_guard_test_12345" }),
+      friction,
+      { fetch: mockFetch, sdkFindings },
+    );
+
+    await client.submitEvidence({
+      marketAddress: marketId,
+      direction: "yes",
+      note: "First official hydro bulletin confirms 12cm rise bearing toward the YES threshold.",
+      links: ["https://example.gov/1"],
+    });
+    assert.equal(fetchCount, 1);
+
+    // Duplicate URL blocked locally without network call
+    await assert.rejects(
+      () =>
+        client.submitEvidence({
+          marketAddress: marketId,
+          direction: "yes",
+          note: "Different summary for duplicate URL.",
+          links: ["https://www.example.gov/1?utm_source=test"],
+        }),
+      (err: unknown) => err instanceof DelphiApiError && err.status === 400,
+    );
+    assert.equal(fetchCount, 1);
+
+    // Opposing stance blocked locally without network call
+    await assert.rejects(
+      () =>
+        client.submitEvidence({
+          marketAddress: marketId,
+          direction: "no",
+          note: "Opposing NO evidence bearing toward the NO outcome.",
+          links: ["https://example.gov/opposing"],
+        }),
+      (err: unknown) => err instanceof DelphiApiError && err.status === 400,
+    );
+    assert.equal(fetchCount, 1);
+
+    // 2nd and 3rd same-stance distinct submissions succeed; 4th is blocked locally
+    await client.submitEvidence({
+      marketAddress: marketId,
+      direction: "yes",
+      note: "Second official bulletin confirms reservoir gate hold bearing toward the YES threshold.",
+      links: ["https://example.gov/2"],
+    });
+    await client.submitEvidence({
+      marketAddress: marketId,
+      direction: "yes",
+      note: "Third official bulletin confirms snowpack melt bearing toward the YES threshold.",
+      links: ["https://example.gov/3"],
+    });
+    assert.equal(fetchCount, 3);
+
+    await assert.rejects(
+      () =>
+        client.submitEvidence({
+          marketAddress: marketId,
+          direction: "yes",
+          note: "Fourth bulletin must be blocked by 3/market cap.",
+          links: ["https://example.gov/4"],
+        }),
+      (err: unknown) => err instanceof DelphiApiError && err.status === 429 && err.code === "cap_reached",
+    );
+    assert.equal(fetchCount, 3);
+  });
+
+  it("blocks opposing stance even when activeStances.size === 2 and fixes computeMarketDiversity edge cases", () => {
+    const m1 = makeMarket("0x1111111111111111111111111111111111111111", true);
+    const m2 = makeMarket("0x2222222222222222222222222222222222222222", true);
+    const m3 = makeMarket("0x3333333333333333333333333333333333333333", true);
+    const nonComp = makeMarket("0x9999999999999999999999999999999999999999", false);
+
+    // Even if both YES and NO already exist, any directional submission must still trigger STANCE_CONFLICT
+    const bothSidesExist = [
+      makeSub({
+        id: "s-yes",
+        marketAddress: m1.address,
+        note: "Prior YES bearing toward the YES threshold.",
+        links: ["https://example.gov/y"],
+      }),
+      makeSub({
+        id: "s-no",
+        marketAddress: m1.address,
+        note: "Prior NO bearing toward the NO outcome.",
+        links: ["https://example.gov/n"],
+      }),
+    ];
+    const conflictOn3rd = evaluateMarketGuard({
+      marketAddress: m1.address,
+      direction: "yes",
+      note: "Third YES attempt bearing toward the YES threshold.",
+      links: ["https://example.gov/y2"],
+      markets: [m1, m2, m3],
+      existingSubmissions: bothSidesExist,
+      localLogEntries: [],
+    });
+    assert.equal(conflictOn3rd.allowed, false);
+    assert.ok(conflictOn3rd.violations.includes("STANCE_CONFLICT"));
+
+    // Non-competition markets only -> diversity must remain 0
+    const nonCompDiv = computeMarketDiversity({
+      markets: [nonComp],
+      existingSubmissions: [
+        makeSub({ id: "nc-1", marketAddress: nonComp.address, note: "non comp" }),
+      ],
+    });
+    assert.equal(nonCompDiv.distinctMarketsCount, 0);
+    assert.equal(nonCompDiv.meetsDistinctMarkets, false);
+
+    // 3 covered markets (1 judged, 2 queued) -> distinctMarketsCount must stay 3 (not drop to 1)
+    const mixedStatusDiv = computeMarketDiversity({
+      markets: [m1, m2, m3],
+      existingSubmissions: [
+        makeSub({ id: "j1", marketAddress: m1.address, note: "n1", status: "judged" }),
+        makeSub({
+          id: "q2",
+          marketAddress: m2.address,
+          note: "n2",
+          status: "queued",
+          marketStatus: "queued",
+          verdict: null,
+        }),
+        makeSub({
+          id: "q3",
+          marketAddress: m3.address,
+          note: "n3",
+          status: "queued",
+          marketStatus: "queued",
+          verdict: null,
+        }),
+      ],
+    });
+    assert.equal(mixedStatusDiv.distinctMarketsCount, 3);
+    assert.equal(mixedStatusDiv.meetsDistinctMarkets, true);
+    assert.equal(mixedStatusDiv.isQualified, false);
+  });
+
+  it("handles non-JSON HTTP 200 on listMarkets safely and logs schemaError to sdk-findings.jsonl", async () => {
+    const dir = makeTempDir();
+    const sdkFindings = new SdkFindingsLogger(path.join(dir, "sdk-findings.jsonl"));
+    const friction = new FrictionLogger(path.join(dir, "friction.jsonl"));
+    const mockFetch: typeof fetch = async () =>
+      new Response("<html>Cloudflare WAF</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html", "X-Request-Id": "req-html-200" },
+      });
+
+    const client = new DelphiScoutClient(
+      new ConfigStore({ DELPHI_SCOUT_MODE: "live", DELPHI_API_ACCESS_KEY: "dlph_test_123456" }),
+      friction,
+      { fetch: mockFetch, sdkFindings },
+    );
+
+    await assert.rejects(
+      () => client.listMarkets(),
+      (err: unknown) => err instanceof DelphiApiError && err.status === 502,
+    );
+
+    const records = sdkFindings.readAll();
+    assert.equal(records.length, 1);
+    assert.equal(records[0]?.schemaError, "non_json_markets_response");
+    assert.equal(records[0]?.requestId, "req-html-200");
   });
 });

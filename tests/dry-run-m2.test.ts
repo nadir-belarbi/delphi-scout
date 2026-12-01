@@ -289,4 +289,31 @@ describe("M2 — Dry-Run Coverage Cycle & Diversity Verification", () => {
     assert.ok(parsed.projectedDiversity.distinctMarketsCount >= 3);
     assert.ok(!stdout.includes("dlph_"));
   });
+
+  it("fails closed when DELPHI_WALLET_ADDRESS and DORAHACKS_WALLET_ADDRESS mismatch", () => {
+    const dir = makeTempDir();
+    const tsxCli = path.resolve(process.cwd(), "node_modules/tsx/dist/cli.mjs");
+    const scriptPath = path.resolve(process.cwd(), "scripts/dry-run.ts");
+
+    assert.throws(() => {
+      execFileSync(
+        process.execPath,
+        [tsxCli, scriptPath, "--dry-run", "--demo", "--json"],
+        {
+          cwd: process.cwd(),
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            DELPHI_SCOUT_MODE: "demo",
+            DELPHI_API_ACCESS_KEY: "",
+            DELPHI_WALLET_ADDRESS: "0x1111111111111111111111111111111111111111",
+            DORAHACKS_WALLET_ADDRESS: "0x2222222222222222222222222222222222222222",
+            DELPHI_EVIDENCE_LOG: path.join(dir, "evidence-log.jsonl"),
+            DELPHI_FRICTION_LOG: path.join(dir, "api-friction.jsonl"),
+            DELPHI_SDK_FINDINGS_LOG: path.join(dir, "sdk-findings.jsonl"),
+          },
+        },
+      );
+    });
+  });
 });

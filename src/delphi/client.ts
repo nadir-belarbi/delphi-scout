@@ -1,11 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { resolveProjectPath, type ConfigStore } from "../config.js";
+import { evaluateMarketGuard, validateEvidenceUrls } from "../gatekeeper/marketGuard.js";
+import { assertNeutralEvidenceNote } from "../mining/noteComposer.js";
 import type { FrictionLogger } from "../telemetry/frictionLogger.js";
-import { SdkFindingsLogger, type SdkFindingInput } from "../telemetry/sdkFindingsLogger.js";
+import {
+  sanitizeFindingText,
+  SdkFindingsLogger,
+  type SdkFindingInput,
+} from "../telemetry/sdkFindingsLogger.js";
 import type {
   CompetitionMarket,
   EntryState,
   EvidenceLimits,
+  EvidenceLogEntry,
   EvidenceMeta,
   EvidenceResult,
   EvidenceTerms,
@@ -138,6 +145,12 @@ export class DelphiScoutClient {
   public readonly simulator: DemoDelphiSimulator;
   private readonly fetchFn: typeof fetch;
   private readonly sdkFindings: SdkFindingsLogger | null;
+  private cachedMarkets: CompetitionMarket[] = [];
+  private cachedLimits: EvidenceLimits | null = null;
+  private readonly cachedEntryStates = new Map<string, EntryState>();
+  private readonly cachedSubmissions = new Map<string, Submission>();
+  private readonly cachedLocalLogs: EvidenceLogEntry[] = [];
+  private readonly seenIdempotencyKeys = new Set<string>();
 
   constructor(
     private readonly config: ConfigStore,
@@ -160,7 +173,8 @@ export class DelphiScoutClient {
   }
 
   private recordSdkFinding(input: SdkFindingInput): void {
-    this.sdkFindings?.log(input);
+    const apiKey = this.config.getInternal().apiKey;
+    this.sdkFindings?.log(input, apiKey ? [apiKey] : undefined);
   }
 
   private isDemo(): boolean {
@@ -254,10 +268,11 @@ export class DelphiScoutClient {
 
     const rawText = await res.text();
     let json: Record<string, unknown> | undefined;
+    let jsonParseError: string | null = null;
     try {
       json = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : undefined;
-    } catch {
-      // non-JSON response
+    } catch (parseErr) {
+      jsonParseError = parseErr instanceof Error ? parseErr.message : "non_json_response";
     }
 
     if (!res.ok) {
@@ -266,6 +281,8 @@ export class DelphiScoutClient {
       const message = String(
         errObj?.message ?? `Evidence API failed (${res.status}): ${rawText.slice(0, 200)}`,
       );
+      const safeErrorMessage =
+        sanitizeFindingText(message, cfg.apiKey ? [cfg.apiKey] : undefined) ?? `HTTP ${res.status}`;
       const retryable =
         typeof errObj?.retryable === "boolean" ? errObj.retryable : res.status >= 500;
       const retryAfterSeconds =
@@ -289,7 +306,7 @@ export class DelphiScoutClient {
         requestId,
         contractVersion: meta.contractVersion,
         errorCode: code,
-        errorMessage: message,
+        errorMessage: safeErrorMessage,
         errorField: field,
         rateLimitLimit: rlLimit,
         rateLimitRemaining: rlRemaining,
@@ -302,7 +319,9 @@ export class DelphiScoutClient {
           ? `${res.status} ${code}${retryAfterSeconds !== null ? ` (retryAfter=${retryAfterSeconds}s)` : ""}`
           : null;
       const schemaError =
-        rawText.trim().length > 0 && !json ? "non_json_error_response" : null;
+        rawText.trim().length > 0 && !json
+          ? `non_json_error_response${jsonParseError ? `: ${jsonParseError}` : ""}`
+          : null;
       this.recordSdkFinding({
         marketId: opts?.marketId ?? null,
         endpoint: path,
@@ -420,6 +439,7 @@ export class DelphiScoutClient {
   }> {
     if (this.isDemo()) {
       const markets = this.simulator.listMarkets();
+      this.cachedMarkets = markets;
       this.friction.record({
         mode: "demo",
         method: "GET",
@@ -433,11 +453,26 @@ export class DelphiScoutClient {
     const cfg = this.config.getInternal();
     const started = Date.now();
     const url = `${cfg.competitionSiteUrl}/markets.json`;
-    const res = await this.fetchFn(url, {
-      method: "GET",
-      signal: AbortSignal.timeout(15_000),
-      headers: { Accept: "application/json", ...this.buildAgentHeaders() },
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(url, {
+        method: "GET",
+        signal: AbortSignal.timeout(15_000),
+        headers: { Accept: "application/json", ...this.buildAgentHeaders() },
+      });
+    } catch (err) {
+      this.recordSdkFinding({
+        marketId: null,
+        endpoint: "/markets.json",
+        httpStatus: 0,
+        requestId: null,
+        latencyMs: Date.now() - started,
+        rateLimitError: null,
+        schemaError: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
     const latencyMs = Date.now() - started;
 
     if (!res.ok) {
@@ -470,7 +505,32 @@ export class DelphiScoutClient {
       );
     }
 
-    const body = (await res.json()) as unknown;
+    const rawMarketsText = await res.text();
+    let body: unknown;
+    try {
+      body = rawMarketsText ? (JSON.parse(rawMarketsText) as unknown) : [];
+    } catch (parseErr) {
+      const reqId = res.headers.get("X-Request-Id") ?? undefined;
+      this.recordSdkFinding({
+        marketId: null,
+        endpoint: "/markets.json",
+        httpStatus: res.status,
+        requestId: reqId ?? null,
+        latencyMs,
+        rateLimitError: null,
+        schemaError: "non_json_markets_response",
+        error: parseErr instanceof Error ? parseErr.message : "non_json_markets_response",
+      });
+      throw new DelphiApiError(
+        502,
+        "server_error",
+        `Invalid non-JSON response from ${url} (HTTP ${res.status}).`,
+        true,
+        null,
+        null,
+        reqId,
+      );
+    }
     const rawList: unknown[] = Array.isArray(body)
       ? body
       : body && typeof body === "object" && Array.isArray((body as { markets?: unknown[] }).markets)
@@ -510,27 +570,47 @@ export class DelphiScoutClient {
       .filter((m): m is CompetitionMarket => m !== null);
 
     if (normalized.length > 0) {
+      this.cachedMarkets = normalized;
       return { markets: normalized, source: "competition-markets-json" };
     }
 
     // Before 17:00 UTC opening, competition.delphi.fyi/markets.json returns [].
     // Optionally inspect Mainnet open markets (marked isCompetitionMarket: false) for preview if key exists.
     if (cfg.apiKey) {
+      const restStart = Date.now();
       try {
-        const restStart = Date.now();
         const restRes = await this.fetchFn(`${cfg.delphiApiBaseUrl}/markets?status=open&limit=25`, {
           method: "GET",
+          signal: AbortSignal.timeout(15_000),
           headers: {
             "X-API-Key": cfg.apiKey,
             Accept: "application/json",
           },
         });
         const restLatency = Date.now() - restStart;
-        if (restRes.ok) {
-          const restJson = (await restRes.json()) as { markets?: Record<string, unknown>[] };
+        const restRaw = await restRes.text();
+        let restJson: { markets?: Record<string, unknown>[] } | null = null;
+        let restParseErr: string | null = null;
+        try {
+          restJson = restRaw ? (JSON.parse(restRaw) as { markets?: Record<string, unknown>[] }) : {};
+        } catch (parseErr) {
+          restParseErr = parseErr instanceof Error ? parseErr.message : "non_json_rest_markets";
+        }
+        this.recordSdkFinding({
+          marketId: null,
+          endpoint: "/markets (rest-fallback)",
+          httpStatus: restRes.status,
+          requestId: restRes.headers.get("X-Request-Id"),
+          latencyMs: restLatency,
+          rateLimitError: restRes.status === 429 ? "429 rate_limited" : null,
+          schemaError: restParseErr ? "non_json_markets_response" : null,
+          error: restRes.ok ? restParseErr : `HTTP ${restRes.status}`,
+        });
+        if (restRes.ok && restJson) {
           const fallbackMarkets = (restJson.markets ?? [])
             .map((raw) => normalizeCompetitionMarket({ ...raw, isCompetitionMarket: false }))
             .filter((m): m is CompetitionMarket => m !== null);
+          this.cachedMarkets = fallbackMarkets;
           this.friction.record({
             mode: "live",
             method: "GET",
@@ -544,8 +624,17 @@ export class DelphiScoutClient {
             note: "competition.delphi.fyi/markets.json is currently empty (pre-opening window). Showing Mainnet non-competition markets for inspection only — wait for 17:00 UTC competition markets to submit for leaderboard rank.",
           };
         }
-      } catch {
-        // Return empty cleanly
+      } catch (restErr) {
+        this.recordSdkFinding({
+          marketId: null,
+          endpoint: "/markets (rest-fallback)",
+          httpStatus: 0,
+          requestId: null,
+          latencyMs: Date.now() - restStart,
+          rateLimitError: null,
+          schemaError: null,
+          error: restErr instanceof Error ? restErr.message : String(restErr),
+        });
       }
     }
 
@@ -577,7 +666,9 @@ export class DelphiScoutClient {
 
   async getLimits(): Promise<EvidenceResult<EvidenceLimits>> {
     if (this.isDemo()) {
-      return this.wrapDemo("GET", "/v1/limits", () => this.simulator.getLimits());
+      const demoLimits = this.wrapDemo("GET", "/v1/limits", () => this.simulator.getLimits());
+      this.cachedLimits = demoLimits.data;
+      return demoLimits;
     }
     const res = await this.evidenceRequest<Record<string, unknown>>("GET", "/limits", {
       schemaCheck: (data) => {
@@ -597,40 +688,46 @@ export class DelphiScoutClient {
       },
     });
     const d = res.data;
+    const limits: EvidenceLimits = {
+      submitsPerHour:
+        typeof d.submitsPerHour === "number" ? d.submitsPerHour : undefined,
+      submissionsPerMarket:
+        typeof d.submissionsPerMarket === "number" ? d.submissionsPerMarket : undefined,
+      submitsLeftThisHour: Number(d.submitsLeftThisHour ?? 0),
+      hourEndsAt: String(d.hourEndsAt ?? ""),
+      dailyCapLeft: String(d.dailyCapLeft ?? "0"),
+      dailyCapResetAt:
+        d.dailyCapResetAt === null || d.dailyCapResetAt === undefined
+          ? null
+          : String(d.dailyCapResetAt),
+      standing:
+        d.standing && typeof d.standing === "object"
+          ? (d.standing as EvidenceLimits["standing"])
+          : undefined,
+      requestId: typeof d.requestId === "string" ? d.requestId : res.meta.requestId,
+    };
+    this.cachedLimits = limits;
     return {
-      data: {
-        submitsPerHour:
-          typeof d.submitsPerHour === "number" ? d.submitsPerHour : undefined,
-        submissionsPerMarket:
-          typeof d.submissionsPerMarket === "number" ? d.submissionsPerMarket : undefined,
-        submitsLeftThisHour: Number(d.submitsLeftThisHour ?? 0),
-        hourEndsAt: String(d.hourEndsAt ?? ""),
-        dailyCapLeft: String(d.dailyCapLeft ?? "0"),
-        dailyCapResetAt:
-          d.dailyCapResetAt === null || d.dailyCapResetAt === undefined
-            ? null
-            : String(d.dailyCapResetAt),
-        standing:
-          d.standing && typeof d.standing === "object"
-            ? (d.standing as EvidenceLimits["standing"])
-            : undefined,
-        requestId: typeof d.requestId === "string" ? d.requestId : res.meta.requestId,
-      },
+      data: limits,
       meta: res.meta,
     };
   }
 
   async getEntryState(marketAddress: string): Promise<EvidenceResult<EntryState>> {
     if (this.isDemo()) {
-      return this.wrapDemo("GET", `/v1/markets/${marketAddress}/entry-state`, () =>
+      const demoState = this.wrapDemo("GET", `/v1/markets/${marketAddress}/entry-state`, () =>
         this.simulator.getEntryState(marketAddress),
       );
+      this.cachedEntryStates.set(marketAddress.toLowerCase(), demoState.data);
+      return demoState;
     }
-    return this.evidenceRequest<EntryState>(
+    const res = await this.evidenceRequest<EntryState>(
       "GET",
       `/markets/${encodeURIComponent(marketAddress)}/entry-state`,
       { marketId: marketAddress },
     );
+    this.cachedEntryStates.set(marketAddress.toLowerCase(), res.data);
+    return res;
   }
 
   /**
@@ -678,16 +775,129 @@ export class DelphiScoutClient {
         "files",
       );
     }
+    if (note.length > 0) {
+      const neutrality = assertNeutralEvidenceNote(note);
+      if (!neutrality.safe) {
+        throw new DelphiApiError(
+          400,
+          "invalid_request",
+          `Blocked by pre-submit note neutrality sanitizer: ${neutrality.violations.join(" | ")}`,
+          false,
+          null,
+          "note",
+        );
+      }
+    }
+    if (links.length > 0) {
+      const urlCheck = validateEvidenceUrls(links);
+      if (!urlCheck.valid) {
+        throw new DelphiApiError(
+          400,
+          "invalid_request",
+          `Blocked bare/landing-page evidence URL: ${urlCheck.blockedUrls.map((b) => `${b.url} (${b.reason})`).join(" | ")}`,
+          false,
+          null,
+          "links[]",
+        );
+      }
+    }
     const rawIdemKey = input.idempotencyKey ?? randomUUID();
     const idempotencyKey = rawIdemKey.replace(/[^\x20-\x7e]/g, "").slice(0, 128) || randomUUID();
 
+    const inferredDirection =
+      input.direction ??
+      (/bearing toward the YES threshold/i.test(note)
+        ? "yes"
+        : /bearing toward the NO outcome/i.test(note)
+          ? "no"
+          : "neutral");
+
+    if (input.marketAddress && !this.seenIdempotencyKeys.has(idempotencyKey)) {
+      const existingSubmissions = this.isDemo()
+        ? this.simulator.listSubmissions({ limit: 100 }).data.items
+        : Array.from(this.cachedSubmissions.values());
+      const existingIds = new Set(existingSubmissions.map((s) => s.id));
+      const localLogEntries = this.isDemo()
+        ? this.cachedLocalLogs.filter((e) => !e.id || existingIds.has(e.id))
+        : this.cachedLocalLogs;
+
+      const guard = evaluateMarketGuard({
+        marketAddress: input.marketAddress,
+        direction: inferredDirection,
+        note,
+        links,
+        markets: this.cachedMarkets,
+        existingSubmissions,
+        localLogEntries,
+        entryState: this.cachedEntryStates.get(input.marketAddress.toLowerCase()) ?? null,
+        limits: this.cachedLimits,
+      });
+
+      if (!guard.allowed) {
+        const isCap = guard.violations.includes("MARKET_CAP_REACHED");
+        throw new DelphiApiError(
+          isCap ? 429 : 400,
+          isCap ? "cap_reached" : "invalid_request",
+          guard.reasons.join(" | "),
+          false,
+          null,
+          "marketAddress",
+        );
+      }
+    }
+
+    const recordSubmissionCache = (sub: Submission): void => {
+      this.seenIdempotencyKeys.add(idempotencyKey);
+      const hasMarket =
+        !input.marketAddress ||
+        sub.markets.some(
+          (m) => m.marketAddress.toLowerCase() === input.marketAddress.toLowerCase(),
+        );
+      const cachedCopy: Submission = {
+        ...sub,
+        note: sub.note ?? (note || null),
+        links: sub.links && sub.links.length > 0 ? sub.links : links,
+        markets: hasMarket
+          ? sub.markets
+          : [
+              {
+                marketAddress: input.marketAddress,
+                status: "queued",
+                verdict: null,
+                reason: null,
+                bounty: null,
+                settlementUpTo: null,
+              },
+            ],
+      };
+      this.cachedSubmissions.set(sub.id, cachedCopy);
+      if (input.marketAddress) {
+        this.cachedLocalLogs.push({
+          at: sub.createdAt || new Date().toISOString(),
+          kind: "submit",
+          mode: cfg.mode,
+          agentId: cfg.agentId,
+          marketAddress: input.marketAddress,
+          direction: inferredDirection,
+          note,
+          links,
+          idempotencyKey,
+          id: sub.id,
+          status: sub.status,
+          verdict: cachedCopy.markets[0]?.verdict ?? null,
+        });
+      }
+    };
+
     if (this.isDemo()) {
-      return this.wrapDemo("POST", "/v1/submissions", () =>
+      const demoRes = this.wrapDemo("POST", "/v1/submissions", () =>
         this.simulator.submitEvidence(
           { ...input, note, links, files, idempotencyKey },
           cfg.agentId,
         ),
       );
+      recordSubmissionCache(demoRes.data);
+      return demoRes;
     }
 
     const form = new FormData();
@@ -709,11 +919,13 @@ export class DelphiScoutClient {
       form.append("files", blob, f.filename);
     }
 
-    return this.evidenceRequest<Submission>("POST", "/submissions", {
+    const liveRes = await this.evidenceRequest<Submission>("POST", "/submissions", {
       body: form,
       headers: { "Idempotency-Key": idempotencyKey },
       marketId: input.marketAddress,
     });
+    recordSubmissionCache(liveRes.data);
+    return liveRes;
   }
 
   async getSubmission(id: string): Promise<EvidenceResult<Submission>> {
@@ -730,13 +942,23 @@ export class DelphiScoutClient {
     limit?: number;
   }): Promise<EvidenceResult<{ items: Submission[]; nextCursor: string | null }>> {
     if (this.isDemo()) {
-      return this.wrapDemo("GET", "/v1/submissions", () => this.simulator.listSubmissions(query));
+      const demoRes = this.wrapDemo("GET", "/v1/submissions", () =>
+        this.simulator.listSubmissions(query),
+      );
+      for (const item of demoRes.data.items) {
+        this.cachedSubmissions.set(item.id, item);
+      }
+      return demoRes;
     }
-    return this.evidenceRequest<{ items: Submission[]; nextCursor: string | null }>(
+    const res = await this.evidenceRequest<{ items: Submission[]; nextCursor: string | null }>(
       "GET",
       "/submissions",
       { query, marketId: query?.market },
     );
+    for (const item of res.data.items) {
+      this.cachedSubmissions.set(item.id, item);
+    }
+    return res;
   }
 
   async retrySubmission(id: string): Promise<EvidenceResult<{ id: string; requestId?: string }>> {
@@ -800,25 +1022,56 @@ export class DelphiScoutClient {
       throw new DelphiApiError(401, "unauthorized", "Mainnet API key required to send feedback.", false, null, null);
     }
     const started = Date.now();
-    const res = await this.fetchFn(`${cfg.feedbackBaseUrl}/v1/feedback`, {
-      method: "POST",
-      headers: {
-        "x-api-key": cfg.apiKey,
-        "Content-Type": "application/json",
-        ...this.buildAgentHeaders(),
-      },
-      body: JSON.stringify({
-        wallet: input.wallet,
-        area: input.area,
-        text: input.text,
-        ...(input.title ? { title: input.title } : {}),
-        ...(input.marketId ? { marketId: input.marketId } : {}),
-        ...(input.submissionId ? { submissionId: input.submissionId } : {}),
-        topic: input.topic || "agent-competition-evidence-mining",
-      }),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${cfg.feedbackBaseUrl}/v1/feedback`, {
+        method: "POST",
+        signal: AbortSignal.timeout(20_000),
+        headers: {
+          "x-api-key": cfg.apiKey,
+          "Content-Type": "application/json",
+          ...this.buildAgentHeaders(),
+        },
+        body: JSON.stringify({
+          wallet: input.wallet,
+          area: input.area,
+          text: input.text,
+          ...(input.title ? { title: input.title } : {}),
+          ...(input.marketId ? { marketId: input.marketId } : {}),
+          ...(input.submissionId ? { submissionId: input.submissionId } : {}),
+          topic: input.topic || "agent-competition-evidence-mining",
+        }),
+      });
+    } catch (err) {
+      this.recordSdkFinding({
+        marketId: input.marketId ?? null,
+        endpoint: "/v1/feedback",
+        httpStatus: 0,
+        requestId: null,
+        latencyMs: Date.now() - started,
+        rateLimitError: null,
+        schemaError: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
     const latencyMs = Date.now() - started;
-    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const rawFeedback = await res.text();
+    let body: Record<string, unknown> = {};
+    let feedbackSchemaErr: string | null = null;
+    try {
+      body = rawFeedback ? (JSON.parse(rawFeedback) as Record<string, unknown>) : {};
+    } catch (parseErr) {
+      void parseErr;
+      feedbackSchemaErr = "non_json_feedback_response";
+    }
+    const rawFeedbackErrMsg = res.ok
+      ? undefined
+      : String(body.message ?? (rawFeedback ? rawFeedback.slice(0, 200) : `HTTP ${res.status}`));
+    const safeFeedbackErrMsg =
+      rawFeedbackErrMsg !== undefined
+        ? sanitizeFindingText(rawFeedbackErrMsg, [cfg.apiKey]) ?? `HTTP ${res.status}`
+        : undefined;
     this.friction.record({
       mode: "live",
       method: "POST",
@@ -826,7 +1079,7 @@ export class DelphiScoutClient {
       status: res.status,
       latencyMs,
       errorCode: res.ok ? undefined : String(body.code ?? "feedback_error"),
-      errorMessage: res.ok ? undefined : String(body.message ?? JSON.stringify(body)),
+      errorMessage: safeFeedbackErrMsg,
     });
     this.recordSdkFinding({
       marketId: input.marketId ?? null,
@@ -835,14 +1088,14 @@ export class DelphiScoutClient {
       requestId: res.headers.get("X-Request-Id"),
       latencyMs,
       rateLimitError: res.status === 429 ? "429 rate_limited" : null,
-      schemaError: null,
-      error: res.ok ? null : String(body.message ?? `HTTP ${res.status}`),
+      schemaError: feedbackSchemaErr,
+      error: res.ok ? null : safeFeedbackErrMsg ?? `HTTP ${res.status}`,
     });
     if (!res.ok) {
       throw new DelphiApiError(
         res.status,
         String(body.code ?? "feedback_error"),
-        String(body.message ?? `Feedback failed (${res.status})`),
+        safeFeedbackErrMsg ?? `Feedback failed (${res.status})`,
         res.status >= 500,
         null,
         null,
@@ -862,15 +1115,39 @@ export class DelphiScoutClient {
     const cfg = this.config.getInternal();
     if (!cfg.apiKey) return [];
     const started = Date.now();
-    const res = await this.fetchFn(`${cfg.feedbackBaseUrl}/v1/feedback?mine=1`, {
-      method: "GET",
-      headers: {
-        "x-api-key": cfg.apiKey,
-        ...this.buildAgentHeaders(),
-      },
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${cfg.feedbackBaseUrl}/v1/feedback?mine=1`, {
+        method: "GET",
+        signal: AbortSignal.timeout(20_000),
+        headers: {
+          "x-api-key": cfg.apiKey,
+          ...this.buildAgentHeaders(),
+        },
+      });
+    } catch (err) {
+      this.recordSdkFinding({
+        marketId: null,
+        endpoint: "/v1/feedback?mine=1",
+        httpStatus: 0,
+        requestId: null,
+        latencyMs: Date.now() - started,
+        rateLimitError: null,
+        schemaError: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return [];
+    }
     const latencyMs = Date.now() - started;
-    const body = (await res.json().catch(() => [])) as unknown;
+    const rawListFeedback = await res.text();
+    let body: unknown = [];
+    let listSchemaErr: string | null = null;
+    try {
+      body = rawListFeedback ? (JSON.parse(rawListFeedback) as unknown) : [];
+    } catch (parseErr) {
+      void parseErr;
+      listSchemaErr = "non_json_feedback_response";
+    }
     this.friction.record({
       mode: "live",
       method: "GET",
@@ -885,10 +1162,10 @@ export class DelphiScoutClient {
       requestId: res.headers.get("X-Request-Id"),
       latencyMs,
       rateLimitError: res.status === 429 ? "429 rate_limited" : null,
-      schemaError: null,
-      error: res.ok ? null : `HTTP ${res.status}`,
+      schemaError: listSchemaErr,
+      error: res.ok ? listSchemaErr : `HTTP ${res.status}`,
     });
-    if (!res.ok) return [];
+    if (!res.ok || listSchemaErr) return [];
     if (Array.isArray(body)) return body as FeedbackEntry[];
     if (body && typeof body === "object" && Array.isArray((body as { items?: unknown[] }).items)) {
       return (body as { items: FeedbackEntry[] }).items;

@@ -18,7 +18,107 @@ export const MIN_JUDGED_SUBMISSIONS = 10;
 export type MarketGuardViolation =
   | "MARKET_CAP_REACHED"
   | "STANCE_CONFLICT"
-  | "DUPLICATE_CLAIM";
+  | "DUPLICATE_CLAIM"
+  | "BARE_LANDING_URL";
+
+export interface BareUrlBlock {
+  url: string;
+  reason: string;
+}
+
+const SPECIFIC_QUERY_KEY_REGEX =
+  /^(?:id|t|doc|item|article|release|version|tag|round|game|station|gewaesser|pegel|product|site|issuedby|action|mode|date|from|to|start|end|year|latitude|longitude|models|forecast_days|series|table|report|snapshot|timestamp)$/i;
+
+const GENERIC_PORTAL_SEGMENTS = new Set([
+  "press",
+  "press-releases",
+  "news",
+  "news-and-publications",
+  "newsroom",
+  "media",
+  "mediacenter",
+  "deliberations",
+  "statistics",
+  "historical",
+  "centralparkhistorical",
+  "releases",
+  "publications",
+  "consumer-price-index.html",
+]);
+
+const INDEX_PATH_REGEX =
+  /^\/(?:[a-z]{2}\/)?(?:index\.(?:html?|php)|default\.aspx|home(?:\.html?)?)$/i;
+
+const BFS_GENERIC_HOME_REGEX = /^\/bfs\/(?:en|de|fr|it)\/home(?:\/|$)/i;
+
+/**
+ * Blocks bare root/landing/index/portal URLs that lack a specific dated release,
+ * article slug, or live API snapshot parameters (preventing no_information & duplicate verdicts).
+ */
+export function validateEvidenceUrls(links: readonly string[]): {
+  valid: boolean;
+  blockedUrls: BareUrlBlock[];
+} {
+  const blockedUrls: BareUrlBlock[] = [];
+
+  for (const raw of links) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch (urlErr) {
+      void urlErr;
+      blockedUrls.push({ url: trimmed, reason: "Malformed evidence URL." });
+      continue;
+    }
+
+    const hasSpecificQuery = Array.from(parsed.searchParams.entries()).some(
+      ([k, v]) =>
+        SPECIFIC_QUERY_KEY_REGEX.test(k) ||
+        /\b202\d[-/]\d{2}[-/]\d{2}\b/.test(v) ||
+        (/\.aspx$/i.test(parsed.pathname) && (k.length >= 2 || v.length > 0)),
+    );
+    if (hasSpecificQuery) {
+      continue;
+    }
+
+    const cleanPath = parsed.pathname.replace(/\/+$/, "") || "/";
+    if (cleanPath === "/") {
+      blockedUrls.push({
+        url: trimmed,
+        reason: "Bare root domain lacks a specific dated release, article slug, or API snapshot.",
+      });
+      continue;
+    }
+
+    if (INDEX_PATH_REGEX.test(cleanPath) || BFS_GENERIC_HOME_REGEX.test(cleanPath)) {
+      blockedUrls.push({
+        url: trimmed,
+        reason: "Generic index/home portal URL lacks a specific dated record or API endpoint.",
+      });
+      continue;
+    }
+
+    const segments = cleanPath
+      .split("/")
+      .filter(Boolean)
+      .map((s) => s.toLowerCase());
+    const lastSeg = segments[segments.length - 1] ?? "";
+    if (
+      GENERIC_PORTAL_SEGMENTS.has(lastSeg) &&
+      !segments.some((s) => /\b202\d\b/.test(s) || /^v\d+\.\d+/.test(s))
+    ) {
+      blockedUrls.push({
+        url: trimmed,
+        reason: `Generic portal/category path ("/${lastSeg}") lacks a specific dated release or snapshot.`,
+      });
+    }
+  }
+
+  return { valid: blockedUrls.length === 0, blockedUrls };
+}
 
 export interface MarketDiversityStatus {
   distinctMarketsCount: number;
@@ -98,7 +198,7 @@ export function computeMarketDiversity(params: {
     if (sub.status === "rejected" || sub.status === "failed") continue;
     for (const sm of sub.markets) {
       const addr = sm.marketAddress.toLowerCase();
-      if (compMarkets.size > 0 && !compMarkets.has(addr)) continue;
+      if (params.markets.length > 0 && !compMarkets.has(addr)) continue;
       const verdictLower = (sm.verdict ?? "").toLowerCase();
       if (sm.status === "not_accepted" || verdictLower === "manipulation") continue;
       covered.add(addr);
@@ -110,8 +210,7 @@ export function computeMarketDiversity(params: {
   }
 
   const uncovered = Array.from(compMarkets).filter((addr) => !covered.has(addr));
-  const distinctMarketsCount =
-    judgedMarkets.size > 0 ? judgedMarkets.size : covered.size;
+  const distinctMarketsCount = covered.size;
 
   return {
     distinctMarketsCount,
@@ -203,15 +302,13 @@ export function evaluateMarketGuard(input: MarketGuardInput): MarketGuardDecisio
 
   const lockedStance: "yes" | "no" | null =
     activeStances.size === 1 ? Array.from(activeStances)[0]! : null;
+  const oppositeStance: "yes" | "no" | null =
+    input.direction === "yes" ? "no" : input.direction === "no" ? "yes" : null;
 
-  if (
-    lockedStance &&
-    (input.direction === "yes" || input.direction === "no") &&
-    input.direction !== lockedStance
-  ) {
+  if (oppositeStance && activeStances.has(oppositeStance)) {
     violations.push("STANCE_CONFLICT");
     reasons.push(
-      `Single-side stance lock: market already has active ${lockedStance.toUpperCase()} evidence; opposing ${input.direction.toUpperCase()} submission would cancel out at settlement.`,
+      `Single-side stance lock: market already has active ${oppositeStance.toUpperCase()} evidence; opposing ${input.direction.toUpperCase()} submission would cancel out at settlement.`,
     );
   }
 
@@ -258,6 +355,14 @@ export function evaluateMarketGuard(input: MarketGuardInput): MarketGuardDecisio
   if (dupReason) {
     violations.push("DUPLICATE_CLAIM");
     reasons.push(dupReason);
+  }
+
+  const urlCheck = validateEvidenceUrls(input.links);
+  if (!urlCheck.valid) {
+    violations.push("BARE_LANDING_URL");
+    for (const b of urlCheck.blockedUrls) {
+      reasons.push(`Bare/landing URL blocked (${b.url}): ${b.reason}`);
+    }
   }
 
   const diversity = computeMarketDiversity({
@@ -336,6 +441,7 @@ export interface DryRunCycleReport {
   mode: ScoutMode;
   modeLabel: string;
   walletValid: boolean;
+  walletBindingReason?: string;
   liveSubmissionsSent: 0;
   marketsScanned: number;
   candidatesDiscovered: number;
@@ -351,6 +457,7 @@ export interface DryRunCycleReport {
 export interface DryRunCycleDeps {
   mode: ScoutMode;
   walletAddress: string;
+  dorahacksWalletAddress?: string;
   runScoutSweep: (opts: {
     autoSubmit: boolean;
     maxPerMarket?: number;
@@ -390,7 +497,9 @@ export async function runDryRunCoverageCycle(
     deps.getLimits().catch(() => null),
   ]);
   const localLogEntries = deps.getLocalLogEntries();
-  const candidates = [...deps.getCandidates()];
+  const candidates = deps
+    .getCandidates()
+    .filter((cand) => cand.status !== "dismissed" && cand.status !== "submitted");
   const currentDiversity = computeMarketDiversity({ markets, existingSubmissions });
 
   if (!currentDiversity.meetsDistinctMarkets) {
@@ -504,6 +613,14 @@ export async function runDryRunCoverageCycle(
     MIN_DISTINCT_MARKETS - projectedDiversity.distinctMarketsCount,
   );
 
+  const hasWalletInput = Boolean(deps.walletAddress.trim() || deps.dorahacksWalletAddress?.trim());
+  const walletBinding = hasWalletInput
+    ? validateWalletBinding(
+        deps.walletAddress,
+        deps.dorahacksWalletAddress ?? deps.walletAddress,
+      )
+    : null;
+
   return {
     dryRun: true,
     mode: deps.mode,
@@ -511,7 +628,8 @@ export async function runDryRunCoverageCycle(
       deps.mode === "demo"
         ? "Demo Mode (Zero-Key Dry-Run)"
         : "Live Mode (Read-Only Dry-Run)",
-    walletValid: Boolean(deps.walletAddress && isValidEthAddress(deps.walletAddress)),
+    walletValid: walletBinding ? walletBinding.valid : false,
+    walletBindingReason: walletBinding?.reason,
     liveSubmissionsSent: 0,
     marketsScanned: sweep.marketsScanned,
     candidatesDiscovered: sweep.candidatesDiscovered,
@@ -537,6 +655,10 @@ export function formatDryRunReport(report: DryRunCycleReport): string {
     `Current Diversity:   ${report.currentDiversity.distinctMarketsCount}/${report.currentDiversity.requiredMarketsCount} distinct markets (${report.currentDiversity.judgedNonManipulationCount}/${report.currentDiversity.requiredJudgedCount} judged)`,
     `Projected Diversity: ${report.projectedDiversity.distinctMarketsCount}/${report.projectedDiversity.requiredMarketsCount} distinct markets (${report.projectedDiversity.judgedNonManipulationCount}/${report.projectedDiversity.requiredJudgedCount} judged) | Target >=3 Markets: ${targetBadge} (Remaining Needed: ${report.remainingMarketsNeeded})`,
   ];
+
+  if (!report.walletValid && report.walletBindingReason) {
+    lines.push(`Wallet Binding Warning: ${report.walletBindingReason}`);
+  }
 
   if (report.evaluations.length > 0) {
     lines.push("", "Top Candidate Decisions:");

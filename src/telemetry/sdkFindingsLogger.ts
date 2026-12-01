@@ -37,15 +37,27 @@ const MAX_TEXT_LENGTH = 500;
 /**
  * Redacts credentials/secrets and collapses newlines so JSONL lines remain single-line and safe.
  */
-export function sanitizeFindingText(value: string | null | undefined): string | null {
+export function sanitizeFindingText(
+  value: string | null | undefined,
+  extraSecrets?: readonly string[],
+): string | null {
   if (value === null || value === undefined) return null;
-  const cleaned = value
-    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+  let cleaned = value
+    .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
     .replace(/\bdlph_[A-Za-z0-9_-]+/g, "dlph_[REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]+/g, "sk-[REDACTED]")
     .replace(/\b0x[0-9a-fA-F]{64}\b/g, "0x[REDACTED_KEY]")
     .replace(/[\r\n]+/g, " ")
     .trim();
+
+  if (extraSecrets) {
+    for (const secret of extraSecrets) {
+      const trimmed = secret.trim();
+      if (trimmed.length >= 8) {
+        cleaned = cleaned.split(trimmed).join("[REDACTED_SECRET]");
+      }
+    }
+  }
 
   if (!cleaned) return null;
   return cleaned.length > MAX_TEXT_LENGTH ? `${cleaned.slice(0, MAX_TEXT_LENGTH - 3)}...` : cleaned;
@@ -65,18 +77,18 @@ export class SdkFindingsLogger {
     return this.logPath;
   }
 
-  log(input: SdkFindingInput): SdkFindingWriteResult {
+  log(input: SdkFindingInput, extraSecrets?: readonly string[]): SdkFindingWriteResult {
     const safeLatency = Number.isFinite(input.latencyMs) ? Math.max(0, Math.round(input.latencyMs)) : 0;
     const record: SdkFindingRecord = {
       timestamp: input.timestamp ?? new Date().toISOString(),
-      marketId: sanitizeFindingText(input.marketId ?? null),
-      endpoint: sanitizeFindingText(input.endpoint) ?? "/",
+      marketId: sanitizeFindingText(input.marketId ?? null, extraSecrets),
+      endpoint: sanitizeFindingText(input.endpoint, extraSecrets) ?? "/",
       httpStatus: Number.isFinite(input.httpStatus) ? input.httpStatus : 0,
-      requestId: sanitizeFindingText(input.requestId ?? null),
+      requestId: sanitizeFindingText(input.requestId ?? null, extraSecrets),
       latencyMs: safeLatency,
-      rateLimitError: sanitizeFindingText(input.rateLimitError ?? null),
-      schemaError: sanitizeFindingText(input.schemaError ?? null),
-      error: sanitizeFindingText(input.error ?? null),
+      rateLimitError: sanitizeFindingText(input.rateLimitError ?? null, extraSecrets),
+      schemaError: sanitizeFindingText(input.schemaError ?? null, extraSecrets),
+      error: sanitizeFindingText(input.error ?? null, extraSecrets),
     };
 
     try {
@@ -88,7 +100,7 @@ export class SdkFindingsLogger {
       return { written: true, record };
     } catch (err) {
       const writeError =
-        sanitizeFindingText(err instanceof Error ? err.message : String(err)) ?? "write_failed";
+        sanitizeFindingText(err instanceof Error ? err.message : String(err), extraSecrets) ?? "write_failed";
       return { written: false, record, writeError };
     }
   }

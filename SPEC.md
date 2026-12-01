@@ -25,3 +25,16 @@ Harden the existing `delphi-scout` pipeline for zero-downtime live submission to
 - **M3 (Adversarial Audit & Launch Checklist):**
   1. Run `bug-auditor` across all touched files and fix any FAIL item.
   2. Output a concise 5-line operator checklist to launch the live daemon today.
+
+## Milestone 4 (M4): Strike-Proof Note Sanitizer + Bare-URL Blocker + Feedback Report
+1. **Sanitize `src/mining/noteComposer.ts`:**
+   - Remove ALL internal debug/control fields (`forceReview`, `forceReviewReason`, internal status tags) and ALL probability/direction steering (`yields P(...)`, `Result: YES/NO`, `confidence`, `est shift`, `vs market`).
+   - Format every `note` strictly as neutral, factual primary evidence: `[Source] ([UTC/Date]): [Exact observed metric/event].`
+   - Add a hard pre-submit assertion/sanitizer that rejects any outgoing `note` matching banned steering or debug regexes before HTTP dispatch.
+2. **Bare-Landing-Page & Crowded-Static-URL Guard:**
+   - Reject bare root/landing pages (paths like `/`, `/index.html`, or generic portals without a specific dated release/article slug or live API snapshot timestamp) to prevent `no_information` and `duplicate` verdicts from eroding `yield = 0.000204`.
+3. **Unit Tests & Verify Gate:**
+   - Add >=5 unit tests verifying that debug keys, probability steering, and bare landing URLs are strictly blocked, and that factual notes pass cleanly.
+   - Run `npm run verify` to exit code 0.
+4. **Draft Feedback Bounty Report (`docs/FEEDBACK-BOUNTY-REPORT.md`):**
+   - Generate a clean, submission-ready Markdown feedback report pulling 3–5 real timestamped `X-Request-Id` examples from `logs/sdk-findings.jsonl` covering: (a) `/limits` SDK v2.4.0 vs OpenAPI 3.1.0 schema drift, (b) `503` disconnect + `429` read-rate documentation gap, (c) `manipulation` classifier transparency, and (d) `below_minimum` payout feedback. Redact all secrets/wallets.

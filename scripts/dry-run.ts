@@ -32,10 +32,15 @@ async function main(): Promise<void> {
   const maxMarkets = Number(arg("max-markets") ?? 15);
   const maxPerMarket = Number(arg("max-per-market") ?? 2);
 
+  const dorahacksWalletAddress = (
+    process.env.DORAHACKS_WALLET_ADDRESS || cfg.walletAddress
+  ).trim();
+
   const report = await runDryRunCoverageCycle(
     {
       mode: cfg.mode,
       walletAddress: cfg.walletAddress,
+      dorahacksWalletAddress,
       runScoutSweep: (opts) => pipeline.runScoutSweep({ ...opts, autoSubmit: false }),
       listMarkets: async () => (await client.listMarkets()).markets,
       listSubmissions: async () => {
@@ -67,6 +72,10 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(formatDryRunReport(report));
+  }
+
+  if (process.env.DORAHACKS_WALLET_ADDRESS && !report.walletValid) {
+    process.exitCode = 1;
   }
 }
 
