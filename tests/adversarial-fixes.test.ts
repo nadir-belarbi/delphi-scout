@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -9,6 +10,7 @@ import { ConfigStore } from "../src/config.js";
 import { DelphiScoutClient } from "../src/delphi/client.js";
 import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
 import { EvidenceMiningPipeline } from "../src/mining/pipeline.js";
+import { startControlDeckServer } from "../src/server/index.js";
 import { EvidenceLogStore } from "../src/tracker/evidenceLog.js";
 import type { CompetitionMarket, EvidenceCandidate } from "../src/types.js";
 
@@ -392,6 +394,119 @@ describe("FIX H2 — Write-Ahead Claim Retry, Ledger Classification & Burst Wake
       });
       assert.ok(wakeMs >= 9 * 60_000 && wakeMs <= 11 * 60_000, `Expected ~10m wakeup for burst, got ${wakeMs}ms`);
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+function rawHttpRequest(opts: {
+  port: number;
+  method?: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: opts.port,
+        method: opts.method ?? "GET",
+        path: opts.path,
+        headers: opts.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("end", () =>
+          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
+        );
+      },
+    );
+    req.on("error", reject);
+    if (opts.body) req.write(opts.body);
+    req.end();
+  });
+}
+
+describe("FIX H3 & T1 — DNS Rebinding (Host + Origin) & Raw Path Traversal Protection", () => {
+  it("H3: rejects forged Host and Origin headers with 403 while allowing legitimate localhost", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h3-"));
+    const config = new ConfigStore({
+      DELPHI_SCOUT_MODE: "demo",
+      DELPHI_EVIDENCE_LOG: path.join(dir, "ev.jsonl"),
+      DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+    });
+    const srv = await startControlDeckServer({ port: 0, host: "127.0.0.1", config });
+    const port = Number(new URL(srv.url).port);
+    try {
+      // Forged Host header on GET /api/status -> 403
+      const badHostGet = await rawHttpRequest({
+        port,
+        path: "/api/status",
+        headers: { Host: "evil.com" },
+      });
+      assert.equal(badHostGet.status, 403);
+
+      // Forged Host on static route -> 403
+      const badHostStatic = await rawHttpRequest({
+        port,
+        path: "/",
+        headers: { Host: "evil.com:4310" },
+      });
+      assert.equal(badHostStatic.status, 403);
+
+      // Forged Origin on POST /api/config -> 403
+      const badOriginPost = await rawHttpRequest({
+        port,
+        method: "POST",
+        path: "/api/config",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          Origin: "https://evil.com",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ mode: "demo" }),
+      });
+      assert.equal(badOriginPost.status, 403);
+
+      // Malformed Origin -> 403
+      const malformedOrigin = await rawHttpRequest({
+        port,
+        path: "/api/status",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          Origin: "not-a-valid-origin",
+        },
+      });
+      assert.equal(malformedOrigin.status, 403);
+
+      // Legitimate localhost Host + Origin -> 200
+      const okGet = await rawHttpRequest({
+        port,
+        path: "/api/status",
+        headers: { Host: `127.0.0.1:${port}`, Origin: `http://localhost:${port}` },
+      });
+      assert.equal(okGet.status, 200);
+
+      // T1: Raw encoded path traversal probes never leak package.json
+      for (const probe of [
+        "/../package.json",
+        "/%2e%2e/package.json",
+        "/..%2fpackage.json",
+        "/%2e%2e%2fpackage.json",
+        "/..%5cpackage.json",
+      ]) {
+        const res = await rawHttpRequest({
+          port,
+          path: probe,
+          headers: { Host: `127.0.0.1:${port}` },
+        });
+        assert.ok([400, 403, 404].includes(res.status), `Probe ${probe} returned ${res.status}`);
+        assert.ok(!res.body.includes("trilingual-evidence-scout"), `Probe ${probe} leaked package.json!`);
+      }
+    } finally {
+      await srv.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

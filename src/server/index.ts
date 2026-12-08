@@ -8,7 +8,7 @@ import { DelphiScoutClient } from "../delphi/client.js";
 import { EvidenceMiningPipeline } from "../mining/pipeline.js";
 import { FrictionLogger } from "../telemetry/frictionLogger.js";
 import { EvidenceLogStore } from "../tracker/evidenceLog.js";
-import { handleApiRoute, type ApiContext } from "./apiRoutes.js";
+import { handleApiRoute, validateLocalHostAndOrigin, type ApiContext } from "./apiRoutes.js";
 
 const PUBLIC_DIR = path.resolve(PROJECT_ROOT, "public");
 
@@ -51,8 +51,28 @@ export function createControlDeckServer(options?: {
           return;
         }
 
-        // Serve static files from ./public/ safely (prevent directory traversal & prefix collision)
-        const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+        const localCheck = validateLocalHostAndOrigin(req);
+        if (!localCheck.ok) {
+          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(localCheck.reason ?? "Forbidden");
+          return;
+        }
+
+        // Serve static files from ./public/ safely (prevent directory traversal & encoded bypass)
+        let decodedPath: string;
+        try {
+          decodedPath = decodeURIComponent(url.pathname);
+        } catch {
+          res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Bad request");
+          return;
+        }
+        if (decodedPath.includes("\\") || decodedPath.includes("\0")) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Not found");
+          return;
+        }
+        const relPath = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
         const safeTarget = path.resolve(PUBLIC_DIR, relPath);
         const insidePublic =
           safeTarget === PUBLIC_DIR || safeTarget.startsWith(PUBLIC_DIR + path.sep);

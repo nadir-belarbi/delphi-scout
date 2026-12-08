@@ -52,6 +52,31 @@ export async function readJsonBody(req: IncomingMessage): Promise<Record<string,
   return parsed as Record<string, unknown>;
 }
 
+const LOCAL_HOST_HEADER_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+const LOCAL_ORIGIN_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+export function validateLocalHostAndOrigin(req: IncomingMessage): { ok: boolean; reason?: string } {
+  const host = String(req.headers.host ?? "").trim();
+  if (!LOCAL_HOST_HEADER_RE.test(host)) {
+    return { ok: false, reason: "Forbidden Host header (localhost/127.0.0.1 only)." };
+  }
+  const rawOrigin = req.headers.origin;
+  if (typeof rawOrigin === "string" && rawOrigin.trim().length > 0) {
+    try {
+      const originUrl = new URL(rawOrigin.trim());
+      if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") {
+        return { ok: false, reason: "Forbidden Origin protocol." };
+      }
+      if (!LOCAL_ORIGIN_HOSTS.has(originUrl.hostname.toLowerCase())) {
+        return { ok: false, reason: "Forbidden cross-origin request." };
+      }
+    } catch {
+      return { ok: false, reason: "Malformed Origin header." };
+    }
+  }
+  return { ok: true };
+}
+
 export async function handleApiRoute(
   req: IncomingMessage,
   res: ServerResponse,
@@ -62,6 +87,12 @@ export async function handleApiRoute(
   const pathname = url.pathname;
 
   if (!pathname.startsWith("/api/")) return false;
+
+  const originCheck = validateLocalHostAndOrigin(req);
+  if (!originCheck.ok) {
+    sendJson(res, 403, { error: originCheck.reason ?? "Forbidden" });
+    return true;
+  }
 
   if (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") {
     const contentType = String(req.headers["content-type"] ?? "").trim().toLowerCase();
