@@ -177,15 +177,12 @@ export function scoreEvNatsCandidate(params: {
     categoryMultiplier = 0.6;
   }
 
-  // Freshness check: >2h non-burst on scheduled feeds or >6h general -> REVIEW cap
-  const rawPub = candidate.source.publishedAt ?? "";
-  const isDateOnlyToday = /^\d{4}-\d{2}-\d{2}$/.test(rawPub) && rawPub === new Date(nowMs).toISOString().slice(0, 10);
-  const pubMs = Date.parse(rawPub);
-  const ageMin = isDateOnlyToday
-    ? 30
-    : Number.isFinite(pubMs)
-      ? Math.max(0, (nowMs - pubMs) / 60_000)
-      : 120;
+  // Freshness check: date-only ages from 00:00 UTC; unparseable/missing -> Infinity (fail-closed REVIEW cap)
+  const rawPub = (candidate.source.publishedAt ?? "").trim();
+  const pubMs = rawPub ? Date.parse(rawPub) : Number.NaN;
+  const ageMin = Number.isFinite(pubMs)
+    ? Math.max(0, (nowMs - pubMs) / 60_000)
+    : Number.POSITIVE_INFINITY;
   let freshnessFactor = 1.0;
   let freshnessCappedToReview = false;
   if (ageMin <= 15) {
@@ -198,7 +195,11 @@ export function scoreEvNatsCandidate(params: {
     freshnessFactor = 0.45;
     if (!params.isCatalystBurst) {
       freshnessCappedToReview = true;
-      reasons.push(`Source age ${Math.round(ageMin / 60)}h > 6h freshness cap -> REVIEW.`);
+      reasons.push(
+        Number.isFinite(ageMin)
+          ? `Source age ${Math.round(ageMin / 60)}h > 6h freshness cap -> REVIEW.`
+          : "Source publication date missing/unparseable -> REVIEW.",
+      );
     }
   }
 

@@ -306,15 +306,17 @@ export class EvidenceMiningPipeline {
       });
       // Detect whether this primary-source card represents a strictly newer official release/forecast date
       // than any prior submission on this market (so live-updating REST endpoints like WSV Pegelonline / NWS aren't false-blocked by static URL dedup)
-      const latestPriorSubDate = existingSubmissions
-        .map((s) => s.createdAt.slice(0, 10))
-        .sort()
+      const latestPriorSubMs = existingSubmissions
+        .map((s) => Date.parse(s.createdAt))
+        .filter((ms) => Number.isFinite(ms))
+        .sort((a, b) => a - b)
         .pop();
-      const effectivePubDate = effectivePubIso.slice(0, 10);
+      const candPubMs = Date.parse(effectivePubIso);
       const isFreshOfficialUpdate = Boolean(
         existingSubmissions.length > 0 &&
-          latestPriorSubDate &&
-          (effectivePubDate > latestPriorSubDate || card.asOfDate > latestPriorSubDate),
+          latestPriorSubMs !== undefined &&
+          Number.isFinite(candPubMs) &&
+          candPubMs > latestPriorSubMs,
       );
 
       const crowding = evaluateCrowdingGate({
@@ -723,17 +725,20 @@ export class EvidenceMiningPipeline {
         `Market ${cand.marketAddress} not found in live market list; refusing to skip Gatekeeper re-evaluation.`,
       );
     }
-    const latestPriorSubDate = freshExisting
-      .map((s) => s.createdAt.slice(0, 10))
-      .sort()
+    const latestPriorSubMs = freshExisting
+      .map((s) => Date.parse(s.createdAt))
+      .filter((ms) => Number.isFinite(ms))
+      .sort((a, b) => a - b)
       .pop();
+    const candPubMs = Date.parse(cand.source.publishedAt ?? "");
     const isFreshOfficialUpdate = Boolean(
       cand.adapterId &&
         cand.adapterId !== "rss-discovery-only" &&
         cand.adapterId !== "tavily-discovery" &&
         freshExisting.length > 0 &&
-        latestPriorSubDate &&
-        (cand.source.publishedAt ?? "").slice(0, 10) > latestPriorSubDate,
+        latestPriorSubMs !== undefined &&
+        Number.isFinite(candPubMs) &&
+        candPubMs > latestPriorSubMs,
     );
     const freshGate = evaluateInformationGain({
       market: freshMarket,

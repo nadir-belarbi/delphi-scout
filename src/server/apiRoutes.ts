@@ -382,6 +382,22 @@ export async function handleApiRoute(
         // ignore
       }
 
+      const rawManualPub = typeof body.publishedAt === "string" ? body.publishedAt.trim() : "";
+      const manualPublishedAt =
+        rawManualPub && Number.isFinite(Date.parse(rawManualPub)) ? rawManualPub : "";
+      const isOfficialHost =
+        domain.endsWith(".gov") ||
+        domain.endsWith(".gob.es") ||
+        domain.endsWith(".gouv.fr") ||
+        domain.endsWith(".gov.ae") ||
+        domain.endsWith(".gov.sa") ||
+        domain.endsWith(".gov.pl") ||
+        domain.endsWith(".gov.br") ||
+        domain.endsWith(".europa.eu") ||
+        domain.endsWith(".wsv.de") ||
+        domain === "usdmdataservices.unl.edu" ||
+        domain === "datatracker.ietf.org";
+
       const gate = evaluateInformationGain({
         market,
         source: {
@@ -391,16 +407,14 @@ export async function handleApiRoute(
           publisher: domain,
           domain,
           url: links[0] ?? "",
-          publishedAt: new Date().toISOString().slice(0, 10),
+          publishedAt: manualPublishedAt,
           retrievedAt: new Date().toISOString(),
-          authorityTier: domain.endsWith(".gov") || domain.endsWith(".gouv.fr") || domain.endsWith(".es") || domain.endsWith(".ae")
-            ? "official_registry"
-            : "primary_filing",
+          authorityTier: isOfficialHost ? "official_registry" : "primary_filing",
           excerpt: note.slice(0, 240),
           englishSummary: note.slice(0, 240),
           keyMetricOrFact: note.slice(0, 180),
           direction,
-          estimatedShiftPp: 8,
+          estimatedShiftPp: 0,
           judgeFetchRisk: "low",
           isLiveFetched: false,
         },
