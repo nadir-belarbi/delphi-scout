@@ -9,7 +9,7 @@ import { CatalystClockAutopilot, FailedSubmitLedger } from "../src/autopilot/cat
 import { ConfigStore } from "../src/config.js";
 import { DelphiApiError, DelphiScoutClient } from "../src/delphi/client.js";
 import { evaluateInformationGain } from "../src/gatekeeper/informationGain.js";
-import { evaluateMarketGuard } from "../src/gatekeeper/marketGuard.js";
+import { evaluateMarketGuard, validateEvidenceUrls } from "../src/gatekeeper/marketGuard.js";
 import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
 import { EvidenceMiningPipeline } from "../src/mining/pipeline.js";
 import { startControlDeckServer } from "../src/server/index.js";
@@ -774,6 +774,57 @@ describe("FIX H6 — Strict forceOverride Allowlist in Live Mode", () => {
       );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("FIX H7 — validateEvidenceUrls Scheme, Private Host & Query Hardening", () => {
+  it("H7: blocks non-http(s), credentials, private/local hosts, empty/generic query bypasses while allowing every real adapter URL", () => {
+    const mustBlock = [
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "data:text/html,hi",
+      "http://localhost/report-2026",
+      "http://127.0.0.1/report-2026",
+      "http://[::1]/report-2026",
+      "http://10.0.0.5/report-2026",
+      "http://192.168.1.1/report-2026",
+      "http://169.254.169.254/latest/meta-data",
+      "http://172.16.0.1/report-2026",
+      "http://100.64.0.1/report-2026",
+      "http://internal.local/report-2026",
+      "https://user:pass@ir.eia.gov/ngs/ngs.html",
+      "https://www.eia.gov/?t=",
+      "https://www.eia.gov/?site=x",
+      "https://www.eia.gov/?date=not-a-date",
+    ];
+    for (const u of mustBlock) {
+      const res = validateEvidenceUrls([u]);
+      assert.equal(res.valid, false, `Expected URL to be blocked: ${u}`);
+    }
+
+    const realAdapterUrls = [
+      "https://olinda.bcb.gov.br/olinda/servico/Expectativas/versao/v1/odata/ExpectativaMercadoMensais?%24top=12&%24format=json",
+      "https://ir.eia.gov/ngs/ngs.html",
+      "https://lichess.org/api/broadcast/round/gBI5kKDi.pgn",
+      "https://datatracker.ietf.org/doc/draft-ietf-tls-esni/doc.json",
+      "https://api.weather.gov/gridpoints/OKX/34,38/forecast",
+      "https://ensemble-api.open-meteo.com/v1/ensemble?latitude=40.7789&longitude=-73.9692&models=ecmwf_ifs025",
+      "https://api.openf1.org/v1/session_result?session_key=9991",
+      "https://api.jolpi.ca/ergast/f1/current/qualifying.json",
+      "https://www.pegelonline.wsv.de/webservices/rest-api/v2/stations/1d26e504-7f9e-480a-b52c-5932be6549ab/WV/measurements.json",
+      "https://api.sejm.gov.pl/sejm/term10/processes/3150",
+      "https://nodejs.org/dist/index.json",
+      "https://go.dev/dl/?mode=json&include=all",
+      "https://github.com/oven-sh/bun/releases/tag/bun-v1.3.4",
+      "https://usdmdataservices.unl.edu/api/StateStatistics/GetDroughtSeverityStatisticsByAreaPercent?aoi=40&startdate=11/1/2026&enddate=12/5/2026&statisticsType=1",
+      "https://en.wikipedia.org/w/api.php?action=query&meta=siteinfo&siprop=statistics&format=json",
+      "https://www.eia.gov/?date=2026-12-08",
+      "https://www.eia.gov/?report=ngs-2026-12-10",
+    ];
+    for (const u of realAdapterUrls) {
+      const res = validateEvidenceUrls([u]);
+      assert.equal(res.valid, true, `Real adapter URL MUST be allowed: ${u} (${JSON.stringify(res.blockedUrls)})`);
     }
   });
 });

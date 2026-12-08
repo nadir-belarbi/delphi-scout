@@ -26,8 +26,49 @@ export interface BareUrlBlock {
   reason: string;
 }
 
-const SPECIFIC_QUERY_KEY_REGEX =
-  /^(?:id|t|doc|item|article|release|version|tag|round|game|station|gewaesser|pegel|product|site|issuedby|action|mode|date|from|to|start|end|year|latitude|longitude|models|forecast_days|series|table|report|snapshot|timestamp)$/i;
+const SPECIFIC_DATE_QUERY_KEY_REGEX =
+  /^(?:date|from|to|start|end|year|timestamp|snapshot)$/i;
+
+const SPECIFIC_ID_QUERY_KEY_REGEX =
+  /^(?:id|t|doc|item|article|release|version|tag|round|game|station|pegel|gewaesser|product|series|table|report)$/i;
+
+const DATE_SHAPED_VALUE_REGEX =
+  /^(?:\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}|\d{10,13}|\d{4}-\d{2}-\d{2}T[\d:.+-Z]+)$/i;
+
+export function isPrivateOrLocalHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".localhost")
+  ) {
+    return true;
+  }
+  // IPv6 ULA (fc00::/7) or link-local (fe80::/10)
+  if (/^(?:fc|fd|fe[89ab])[0-9a-f]{0,2}:/i.test(host)) {
+    return true;
+  }
+  // Decimal or hex integer IP literal (e.g. 2130706433 or 0x7f000001)
+  if (/^(?:\d+|0x[0-9a-f]+)$/i.test(host)) {
+    return true;
+  }
+  // IPv4 private / loopback / link-local / CGNAT
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
 
 const GENERIC_PORTAL_SEGMENTS = new Set([
   "press",
@@ -52,8 +93,8 @@ const INDEX_PATH_REGEX =
 const BFS_GENERIC_HOME_REGEX = /^\/bfs\/(?:en|de|fr|it)\/home(?:\/|$)/i;
 
 /**
- * Blocks bare root/landing/index/portal URLs that lack a specific dated release,
- * article slug, or live API snapshot parameters (preventing no_information & duplicate verdicts).
+ * Blocks non-http(s), credentialed, private/local, and bare root/landing/index/portal URLs
+ * that lack a specific dated release, article slug, or live API snapshot parameters.
  */
 export function validateEvidenceUrls(links: readonly string[]): {
   valid: boolean;
@@ -74,12 +115,47 @@ export function validateEvidenceUrls(links: readonly string[]): {
       continue;
     }
 
-    const hasSpecificQuery = Array.from(parsed.searchParams.entries()).some(
-      ([k, v]) =>
-        SPECIFIC_QUERY_KEY_REGEX.test(k) ||
-        /\b202\d[-/]\d{2}[-/]\d{2}\b/.test(v) ||
-        (/\.aspx$/i.test(parsed.pathname) && (k.length >= 2 || v.length > 0)),
-    );
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      blockedUrls.push({
+        url: trimmed,
+        reason: `Unsupported URL scheme "${parsed.protocol}" (only http/https allowed).`,
+      });
+      continue;
+    }
+
+    if (parsed.username || parsed.password) {
+      blockedUrls.push({
+        url: trimmed,
+        reason: "URLs containing embedded username/password credentials are prohibited.",
+      });
+      continue;
+    }
+
+    if (isPrivateOrLocalHostname(parsed.hostname)) {
+      blockedUrls.push({
+        url: trimmed,
+        reason: `Private, loopback, or local hostname "${parsed.hostname}" is not publicly verifiable.`,
+      });
+      continue;
+    }
+
+    const hasSpecificQuery = Array.from(parsed.searchParams.entries()).some(([k, v]) => {
+      const val = v.trim();
+      if (!val) return false;
+      if (SPECIFIC_DATE_QUERY_KEY_REGEX.test(k) && DATE_SHAPED_VALUE_REGEX.test(val)) {
+        return true;
+      }
+      if (SPECIFIC_ID_QUERY_KEY_REGEX.test(k)) {
+        return true;
+      }
+      if (/\b202\d[-/]\d{2}[-/]\d{2}\b/.test(val)) {
+        return true;
+      }
+      if (/\.aspx$/i.test(parsed.pathname) && (k.length >= 2 || val.length > 0)) {
+        return true;
+      }
+      return false;
+    });
     if (hasSpecificQuery) {
       continue;
     }
