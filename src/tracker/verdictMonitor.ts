@@ -3,6 +3,10 @@ import path from "node:path";
 
 export const V22_CUTOFF_ISO = "2026-11-29T09:00:00Z";
 
+function normalizeVerdictKey(verdict: string | null | undefined): string {
+  return (verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+}
+
 export interface MonitoredVerdict {
   at: string;
   submissionId: string;
@@ -77,10 +81,12 @@ export class VerdictMonitor {
   }
 
   record(event: Omit<MonitoredVerdict, "at"> & { at?: string }): void {
-    if (this.seenIds.has(event.submissionId)) return;
-    this.seenIds.add(event.submissionId);
+    const dedupKey = `${event.submissionId}::${event.marketAddress.toLowerCase()}`;
+    if (this.seenIds.has(dedupKey) || this.seenIds.has(event.submissionId)) return;
+    this.seenIds.add(dedupKey);
     this.events.push({
       ...event,
+      verdict: normalizeVerdictKey(event.verdict),
       at: event.at ?? new Date().toISOString(),
     });
     this.persist();
@@ -111,14 +117,16 @@ export class VerdictMonitor {
 
     for (const [key, list] of groups.entries()) {
       const total = list.length;
-      const accepted = list.filter((e) => e.verdict === "accepted").length;
+      const accepted = list.filter((e) => normalizeVerdictKey(e.verdict) === "accepted").length;
       const postCutoffList = list.filter((e) => Date.parse(e.at) >= cutoffMs);
-      const manipulationCount = postCutoffList.filter((e) => e.verdict === "manipulation").length;
+      const manipulationCount = postCutoffList.filter(
+        (e) => normalizeVerdictKey(e.verdict) === "manipulation",
+      ).length;
 
       let consecutiveNonAccepts = 0;
       let lastNonAcceptMs = 0;
       for (let i = postCutoffList.length - 1; i >= 0; i -= 1) {
-        if (postCutoffList[i]!.verdict === "accepted") break;
+        if (normalizeVerdictKey(postCutoffList[i]!.verdict) === "accepted") break;
         consecutiveNonAccepts += 1;
         if (lastNonAcceptMs === 0) lastNonAcceptMs = Date.parse(postCutoffList[i]!.at) || nowMs;
       }
@@ -156,7 +164,9 @@ export class VerdictMonitor {
 
     // System-wide pause is scoped STRICTLY to post-v2.2 `manipulation` verdicts.
     // Normal non-accept streaks put only the specific (adapterId, marketFamily) into 12h COOLDOWN.
-    const anyManipulation = activeEvents.some((e) => e.verdict === "manipulation");
+    const anyManipulation = activeEvents.some(
+      (e) => normalizeVerdictKey(e.verdict) === "manipulation",
+    );
 
     let systemWidePause = false;
     let systemWidePauseReason: string | null = null;

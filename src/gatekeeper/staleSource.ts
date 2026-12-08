@@ -49,7 +49,7 @@ export function evaluateStaleSourceGuard(params: {
 
   const srcYear = new Date(parsedMs).getUTCFullYear();
   const ageHours = Number(Math.max(0, (nowMs - parsedMs) / 3_600_000).toFixed(1));
-  const priorYearBlocked = srcYear < expectedYear;
+  const priorYearBlocked = srcYear < expectedYear && ageHours > 72;
   if (priorYearBlocked) {
     reasons.push(
       `Stale prior-year source vintage (${params.sourceDate}, year ${srcYear} < expected ${expectedYear}).`,

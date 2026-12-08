@@ -60,18 +60,26 @@ export const wikipediaStatsAdapter: PrimaryAdapter = {
 
     let dailyCreationRates: Array<{ day: string; created: number }> = [];
     if (rateRes && rateRes.ok) {
-      const rj = (await rateRes.json()) as {
-        items?: Array<{ results?: Array<{ timestamp?: string; new_pages?: number }> }>;
-      };
-      dailyCreationRates = (rj.items?.[0]?.results ?? [])
-        .filter((x) => typeof x.new_pages === "number" && x.timestamp)
-        .map((x) => ({ day: String(x.timestamp).slice(0, 10), created: x.new_pages! }));
+      try {
+        const rj = (await rateRes.json()) as {
+          items?: Array<{ results?: Array<{ timestamp?: string; new_pages?: number }> }>;
+        };
+        dailyCreationRates = (rj.items?.[0]?.results ?? [])
+          .filter((x) => typeof x.new_pages === "number" && x.timestamp)
+          .map((x) => ({ day: String(x.timestamp).slice(0, 10), created: x.new_pages! }));
+      } catch {
+        dailyCreationRates = [];
+      }
     }
 
     // Target resolution time (Dec 10, 2026 12:00 UTC or market.closeAt)
-    const targetMs = market.closeAt && Number.isFinite(Date.parse(market.closeAt))
-      ? Date.parse(market.closeAt)
-      : Date.parse(market.evidenceCutoffAt) + 24 * 3600_000;
+    const rawCloseMs = market.closeAt ? Date.parse(market.closeAt) : Number.NaN;
+    const rawCutoffMs = Date.parse(market.evidenceCutoffAt);
+    const targetMs = Number.isFinite(rawCloseMs)
+      ? rawCloseMs
+      : Number.isFinite(rawCutoffMs)
+        ? rawCutoffMs + 24 * 3600_000
+        : ctx.nowMs + 7 * 24 * 3600_000;
     const daysRemaining = Math.max(0.1, (targetMs - ctx.nowMs) / (24 * 3600_000));
     const gapArticles = threshold - currentArticles;
 

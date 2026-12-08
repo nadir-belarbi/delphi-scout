@@ -43,9 +43,23 @@ function isRejectionMotion(v: SejmVoting | null | undefined): boolean {
 
 function findLatestVoting(stages: SejmStage[] = []): SejmVoting | null {
   let found: SejmVoting | null = null;
+  let foundKey = "";
+  let foundNum = -1;
   const walk = (list: SejmStage[]) => {
     for (const s of list) {
-      if (s.voting && typeof s.voting.yes === "number") found = s.voting;
+      if (s.voting && typeof s.voting.yes === "number") {
+        const dKey = (s.voting.date ?? s.date ?? "").trim();
+        const vNum = typeof s.voting.votingNumber === "number" ? s.voting.votingNumber : 0;
+        if (
+          !found ||
+          dKey > foundKey ||
+          (dKey === foundKey && vNum >= foundNum)
+        ) {
+          found = s.voting;
+          foundKey = dKey;
+          foundNum = vNum;
+        }
+      }
       if (Array.isArray(s.children)) walk(s.children);
     }
   };
@@ -132,12 +146,13 @@ export const sejmBudgetAdapter: PrimaryAdapter = {
           : billVote.yes
         : null;
 
+    const companionIsRejection = isRejectionMotion(companionVote);
     let direction: EvidenceCard["direction"] = "YES";
     let derivedYesPct = 66;
     if (billVote && !billVoteIsRejection && typeof billVote.yes === "number" && bill.passed !== undefined) {
       direction = billVote.yes >= thresholdVotes ? "YES" : "NO";
       derivedYesPct = billVote.yes >= thresholdVotes ? 96 : 4;
-    } else if (companionVote && typeof companionVote.yes === "number") {
+    } else if (companionVote && !companionIsRejection && typeof companionVote.yes === "number") {
       // Companion budget implementation act (Print 3154) passed Nov 27 is the freshest live coalition whip test
       const compMargin = companionVote.yes - thresholdVotes;
       const billDefense = billProSupportVotes ?? companionVote.yes;
@@ -208,11 +223,16 @@ export const sejmBudgetAdapter: PrimaryAdapter = {
 
     const resolutionRelevance = `Queries api.sejm.gov.pl directly (the exact sejm.gov.pl resolution authority) for Print 3150 (2027 Budget Bill) and companion Print 3154 vote discipline against the >=${thresholdVotes} YES deputies threshold.`;
 
+    const exportedNumericValue =
+      billProSupportVotes ??
+      (!companionIsRejection ? companionVote?.yes : undefined) ??
+      stages.length;
+
     ctx.stateStore.set({
       adapterId: this.id,
       marketAddress: market.address,
       payloadHash: sha1Short(`${bill.changeDate}-${stages.length}-${companion?.changeDate}-${companionVote?.yes ?? "na"}`),
-      lastNumericValue: billVote?.yes ?? companionVote?.yes ?? stages.length,
+      lastNumericValue: exportedNumericValue,
       lastAsOfDate: latestChangeDate,
       updatedAt: nowIso,
     });
@@ -220,7 +240,7 @@ export const sejmBudgetAdapter: PrimaryAdapter = {
     return [
       {
         marketId: market.address,
-        sourceId: `adapter-${this.id}-${sha1Short(`${bill.number}-${latestChangeDate}-${billVote?.yes ?? companionVote?.yes ?? stages.length}`)}`,
+        sourceId: `adapter-${this.id}-${sha1Short(`${bill.number}-${latestChangeDate}-${exportedNumericValue}`)}`,
         adapterId: this.id,
         archetype: "elections",
         sourceUrl: SEJM_BUDGET_PROCESS_URL,
@@ -229,15 +249,22 @@ export const sejmBudgetAdapter: PrimaryAdapter = {
         language: "en",
         retrievedAt: nowIso,
         factText,
-        numericValue: billVote?.yes ?? companionVote?.yes ?? stages.length,
-        unit: billVote?.yes !== undefined || companionVote?.yes !== undefined ? "yes_votes" : "stages",
+        numericValue: exportedNumericValue,
+        unit:
+          billProSupportVotes !== null || (!companionIsRejection && companionVote?.yes !== undefined)
+            ? "yes_votes"
+            : "stages",
         thresholdValue: thresholdVotes,
         asOfDate: latestChangeDate,
         delta: edgePp,
         direction,
         resolutionRelevance,
         whyNew,
-        confidence: billVote?.yes !== undefined ? 0.95 : companionVote?.yes !== undefined ? 0.78 : 0.68,
+        confidence: hasThirdReadingVote
+          ? 0.95
+          : companionVote && !companionIsRejection && companionVote.yes !== undefined
+            ? 0.78
+            : 0.68,
         estimatedShiftPp: Number(Math.min(25, Math.max(7, Math.abs(edgePp) * 0.7)).toFixed(1)),
         rawExcerpt: `Sejm RP Print ${bill.number} ("${bill.title}"): stage="${lastStage?.stageName ?? "committee"}" (${lastStage?.date ?? ""}); companion Print ${companion?.number ?? "3154"} passed=${Boolean(companion?.passed)} (${companion?.changeDate ?? ""}).`,
         stats: {

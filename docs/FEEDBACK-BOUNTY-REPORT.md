@@ -3,7 +3,7 @@
 - **Agent:** `trilingual-evidence-scout`
 - **Account Wallet (Masked):** `0x326a...0028` (exact match on Delphi Mainnet & DoraHacks)
 - **SDK Tested:** `@gensyn-ai/gensyn-delphi-sdk` `v2.4.0` vs live OpenAPI `3.1.0` (`contract 1.0.0`)
-- **Telemetry Source:** `logs/sdk-findings.jsonl` (`236` live SDK records captured) & live production submission receipts
+- **Telemetry Source:** `logs/sdk-findings.jsonl` (`236` live SDK records at initial M4 capture; `52,000+` cumulative live production records) & live production submission receipts
 
 ---
 

@@ -486,6 +486,8 @@ describe("Primary-Source Adapters, Delta Auditor, Shadow Judge, Scheduler & Outc
             makeMarket({
               address: "0x9999999999999999999999999999999999999999",
               question: "Will generic unadapted political rumor happen before Dec 9, 2026?",
+              evidenceCutoffAt: new Date(Date.now() + 72 * 3_600_000).toISOString(),
+              closeAt: new Date(Date.now() + 96 * 3_600_000).toISOString(),
               dataSources: ["https://example.org/news"],
             }),
           ]),

@@ -9,6 +9,8 @@ import type { EvidenceDirection, EvidenceLogEntry, ScoutMode, SupportedLanguage 
  * - `no_answer` records network timeouts with the idempotencyKey so retries stay idempotent.
  * - `result` records terminal verdicts & USDC.e bounties.
  */
+const MAX_EVIDENCE_LOG_ENTRIES = 5000;
+
 export class EvidenceLogStore {
   private readonly logPath: string;
   private entries: EvidenceLogEntry[] = [];
@@ -30,9 +32,10 @@ export class EvidenceLogStore {
     if (!existsSync(this.logPath)) return;
     try {
       const raw = readFileSync(this.logPath, "utf8");
-      this.entries = raw
+      const parsed = raw
         .split(/\r?\n/)
         .filter((line) => line.trim().length > 0)
+        .slice(-MAX_EVIDENCE_LOG_ENTRIES)
         .map((line) => {
           try {
             return JSON.parse(line) as EvidenceLogEntry;
@@ -41,6 +44,7 @@ export class EvidenceLogStore {
           }
         })
         .filter((e): e is EvidenceLogEntry => e !== null);
+      this.entries = parsed;
     } catch {
       this.entries = [];
     }
@@ -52,6 +56,9 @@ export class EvidenceLogStore {
       ...entry,
     };
     this.entries.push(full);
+    if (this.entries.length > MAX_EVIDENCE_LOG_ENTRIES) {
+      this.entries.splice(0, this.entries.length - MAX_EVIDENCE_LOG_ENTRIES);
+    }
     try {
       this.ensureDir();
       appendFileSync(this.logPath, `${JSON.stringify(full)}\n`, "utf8");

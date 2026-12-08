@@ -126,8 +126,8 @@ export function computeQualificationProgress(params: {
         slot.hedgeConflict = true;
       }
 
-      const verdictLower = (sm.verdict ?? "").toLowerCase();
-      const isManipulation = verdictLower === "manipulation";
+      const verdictNorm = (sm.verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+      const isManipulation = verdictNorm === "manipulation";
 
       if (isManipulation && within24h) {
         manipulationStrikes24h += 1;
@@ -139,14 +139,14 @@ export function computeQualificationProgress(params: {
         qualifiedMarketSet.add(addrKey);
       }
 
-      if (sm.status === "accepted" || verdictLower === "accepted") {
+      if (sm.status === "accepted" || verdictNorm === "accepted") {
         acceptedCount += 1;
         slot.acceptedCount += 1;
       } else if (
-        verdictLower === "duplicate" ||
-        verdictLower === "irrelevant" ||
-        verdictLower === "unverifiable" ||
-        verdictLower === "no information" ||
+        verdictNorm === "duplicate" ||
+        verdictNorm === "irrelevant" ||
+        verdictNorm === "unverifiable" ||
+        verdictNorm === "no_information" ||
         isManipulation
       ) {
         rejectedOrDuplicateCount += 1;

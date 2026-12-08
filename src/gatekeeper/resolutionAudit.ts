@@ -98,32 +98,67 @@ export function auditMarketResolutionSpec(market: CompetitionMarket): Resolution
     const cleaned = Number(numMatch[1].replace(/,/g, ""));
     if (Number.isFinite(cleaned)) threshold = cleaned;
   }
-  const inclusive = !/\b(strictly more|above|under|strictly)\b/i.test(q) || /≥|>=|at least|or higher|or later|or more/i.test(q);
+  const isLowerBound =
+    !/\b(?:below|under|less\s+than|lower\s+than|at\s+most|or\s+lower)\b|<|<=|≤/i.test(q);
+  const inclusive =
+    !/\b(?:strictly\s+more|strictly\s+less|above|below|under|strictly)\b|[<>](?!=)/i.test(q) ||
+    /≥|>=|≤|<=|at\s+least|at\s+most|or\s+higher|or\s+lower|or\s+later|or\s+more/i.test(q);
+  // Rounding half-step sign:
+  //   >= X (inclusive lower bound) -> X - halfStep;  > X (strict lower bound) -> X + halfStep
+  //   <= X (inclusive upper bound) -> X + halfStep;  < X (strict upper bound) -> X - halfStep
+  const roundSign = isLowerBound ? (inclusive ? -1 : 1) : inclusive ? 1 : -1;
 
   let roundingRule = "exact_reported_value";
   let effectiveLatentThreshold = threshold;
   if (lower.includes("ipca") && threshold !== null) {
     roundingRule = "2_decimal_round_half_up";
-    effectiveLatentThreshold = Number((threshold - 0.005).toFixed(3));
+    effectiveLatentThreshold = Number((threshold + roundSign * 0.005).toFixed(3));
   } else if (lower.includes("minimum temperature") && threshold !== null) {
     roundingRule = "nearest_integer_degree_F_CLI";
-    effectiveLatentThreshold = Number((threshold - 0.5).toFixed(2));
+    effectiveLatentThreshold = Number((threshold + roundSign * 0.5).toFixed(2));
   } else if (lower.includes("cpi") && threshold !== null) {
     roundingRule = "1_decimal_official_print";
-    effectiveLatentThreshold = Number((threshold - 0.05).toFixed(3));
+    effectiveLatentThreshold = Number((threshold + roundSign * 0.05).toFixed(3));
   }
 
   // 4. Target date & timezone
+  const MONTH_MAP: Record<string, string> = {
+    jan: "01",
+    january: "01",
+    feb: "02",
+    february: "02",
+    mar: "03",
+    march: "03",
+    apr: "04",
+    april: "04",
+    may: "05",
+    jun: "06",
+    june: "06",
+    jul: "07",
+    july: "07",
+    aug: "08",
+    august: "08",
+    sep: "09",
+    sept: "09",
+    september: "09",
+    oct: "10",
+    october: "10",
+    nov: "11",
+    november: "11",
+    dec: "12",
+    december: "12",
+  };
   const dateMatch =
     q.match(/\b(202\d-\d{2}-\d{2})\b/) ??
-    q.match(/\b(Nov|Dec|Jan|Feb)\s+(\d{1,2}),?\s*(202\d)\b/i);
+    q.match(
+      /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),?\s*(202\d)\b/i,
+    );
   let targetDate: string | null = null;
   if (dateMatch) {
     if (dateMatch[0]!.includes("-")) {
       targetDate = dateMatch[1]!;
     } else {
-      const months: Record<string, string> = { nov: "11", dec: "12", jan: "01", feb: "02" };
-      const mm = months[dateMatch[1]!.toLowerCase()];
+      const mm = MONTH_MAP[dateMatch[1]!.toLowerCase()];
       if (mm) targetDate = `${dateMatch[3]}-${mm}-${String(Number(dateMatch[2])).padStart(2, "0")}`;
     }
   } else if (market.closeAt && Number.isFinite(Date.parse(market.closeAt))) {

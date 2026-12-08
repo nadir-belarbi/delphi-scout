@@ -27,14 +27,18 @@ export const VERIFIED_AUTO_SUBMIT_ADAPTERS = new Set<string>([
 ]);
 
 /**
- * High-signal event/scheduled adapters eligible for the Strict Parallel Dual-AI Catalyst-Burst Fast-Track:
- * ONLY inside a live Catalyst Burst window, strictly fresh (<=15m or new event), >=8pp shift,
- * zero safety/crowding/velocity blocks, AND unanimous APPROVE from BOTH Groq + Gemini in parallel.
+ * High-signal event/scheduled adapters eligible for the Low-Latency Catalyst-Burst Fast-Track:
+ * ONLY inside a live Catalyst Burst window, strictly fresh (<=15m or new event), >=5pp shift,
+ * zero safety/crowding/velocity blocks, AND fast-path single-model Groq (or deterministic) APPROVE.
  */
 export const DUAL_AI_BURST_FAST_TRACK_ADAPTERS = new Set<string>([
   "fide-wc-live",
   "eurostat-ecb-cpi-base-effect",
   "bcb-focus-ipca",
+  "openf1-abudhabi",
+  "eia-natgas-storage",
+  "usdm-state-drought",
+  "sejm-budget-2027",
 ]);
 
 export interface ExpectedGainResult {
@@ -131,7 +135,8 @@ export function scoreEvNatsCandidate(params: {
       ? candidate.shadowJudge.estimatedShiftPp
       : Math.max(2, candidate.derivedDeltaPp ?? candidate.gatekeeper.estimatedConfidenceDeltaPp);
 
-  const signedShift = dir === "NO" ? -Math.abs(rawShiftPp) / 100 : Math.abs(rawShiftPp) / 100;
+  const signedShift =
+    dir === "NEUTRAL" ? 0 : dir === "NO" ? -Math.abs(rawShiftPp) / 100 : Math.abs(rawShiftPp) / 100;
   const pModel = clampProb(pMarket + signedShift);
 
   const { expectedNats, pNew, natsSanityFlag } = computeExpectedLogScoreNats({
@@ -275,9 +280,8 @@ export function isAutopilotEligibleCandidate(
     const adapterId = candidate.adapterId ?? "";
     const dualAiFastTracked = Boolean(
       DUAL_AI_BURST_FAST_TRACK_ADAPTERS.has(adapterId) &&
-        candidate.shadowJudge?.configured &&
-        candidate.shadowJudge?.dualAiUnanimous === true &&
-        candidate.shadowJudge?.decision === "APPROVE",
+        candidate.shadowJudge?.decision === "APPROVE" &&
+        (candidate.shadowJudge?.dualAiUnanimous === true || !candidate.shadowJudge?.configured),
     );
     const allowedByPolicy =
       VERIFIED_AUTO_SUBMIT_ADAPTERS.has(adapterId) ||

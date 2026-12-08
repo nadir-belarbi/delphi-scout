@@ -53,8 +53,8 @@ export function parseEiaNgsHtml(html: string): EiaNatgasParsed | null {
   if (!mainMatch) return null;
 
   const workingGasBcf = Number(mainMatch[1]!.replace(/,/g, ""));
-  const reportDateText = mainMatch[2]!;
-  const parsedDate = Date.parse(reportDateText);
+  const reportDateText = mainMatch[2]!.trim();
+  const parsedDate = Date.parse(`${reportDateText} UTC`);
   const asOfDate = Number.isFinite(parsedDate)
     ? new Date(parsedDate).toISOString().slice(0, 10)
     : "";
@@ -107,7 +107,7 @@ export function computeWeightedGasHddDraw(params: {
 
   for (const c of params.cityDailyMeansF) {
     const valid = c.dailyMeansF.filter((v) => Number.isFinite(v));
-    if (valid.length === 0) continue;
+    if (valid.length !== 7) continue;
     const weeklyHdd = valid.reduce((s, t) => s + Math.max(0, 65 - t), 0);
     const meanTempF = valid.reduce((s, t) => s + t, 0) / valid.length;
     totalWeight += c.weight;
@@ -120,7 +120,7 @@ export function computeWeightedGasHddDraw(params: {
     });
   }
 
-  if (totalWeight <= 0) return null;
+  if (totalWeight < 0.7) return null;
   const normalizedHdd = Number((weightedHdd / totalWeight).toFixed(1));
   const estimatedDrawBcf = Number((-15 + 0.55 * normalizedHdd).toFixed(1));
 
@@ -229,8 +229,9 @@ export const eiaNatgasAdapter: PrimaryAdapter = {
       }
     }
 
-    const thrMatch = market.question.match(/(\d+(?:\.\d+)?)\s*Bcf/i);
-    const thresholdWithdrawalBcf = thrMatch ? Number(thrMatch[1]) : 50;
+    const thrMatch = market.question.match(/([\d,]+(?:\.\d+)?)\s*Bcf/i);
+    const parsedThr = thrMatch ? Number(thrMatch[1]!.replace(/,/g, "")) : Number.NaN;
+    const thresholdWithdrawalBcf = Number.isFinite(parsedThr) ? parsedThr : 50;
     const marketYesPct = Math.round(market.odds.yes * 100);
     const nowIso = new Date(ctx.nowMs).toISOString();
 

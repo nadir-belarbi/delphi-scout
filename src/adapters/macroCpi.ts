@@ -32,7 +32,13 @@ export function computeGermanLaenderComposite(prints: LaenderCpiInput[]): {
   let momSum = 0;
   const csvRows: string[][] = [["state", "destatis_weight", "yoy_pct", "mom_pct", "as_of_date"]];
 
+  const deduped = new Map<string, LaenderCpiInput>();
   for (const p of prints) {
+    deduped.set(p.state, p);
+  }
+  const uniquePrints = Array.from(deduped.values());
+
+  for (const p of uniquePrints) {
     const w = GERMAN_LAENDER_WEIGHTS[p.state];
     if (!w) continue;
     weightSum += w;
@@ -65,9 +71,10 @@ export function computeCpiBaseEffect(params: {
   const requiredIndexForThreshold = Number(
     (params.yearAgoIndex * (1 + params.thresholdYoYPct / 100)).toFixed(3),
   );
-  const requiredMoMPct = Number(
-    (((requiredIndexForThreshold / params.priorMonthIndex) - 1) * 100).toFixed(3),
-  );
+  const requiredMoMPct =
+    Number.isFinite(params.priorMonthIndex) && params.priorMonthIndex > 0
+      ? Number((((requiredIndexForThreshold / params.priorMonthIndex) - 1) * 100).toFixed(3))
+      : 0;
   let historicalExceedanceRatePct: number | null = null;
   if (params.historicalSameMonthMoMPcts && params.historicalSameMonthMoMPcts.length > 0) {
     const hits = params.historicalSameMonthMoMPcts.filter((m) => m >= requiredMoMPct).length;
@@ -203,11 +210,16 @@ export const macroCpiAdapter: PrimaryAdapter = {
     const obs = new Map<string, number>();
     if (isGerman) {
       const csv = await res.text();
-      const lines = csv.trim().split(/\r?\n/);
+      const lines = csv.replace(/^\uFEFF/, "").trim().split(/\r?\n/);
+      const headerCols = (lines[0] ?? "").split(",").map((h) => h.trim().replace(/^"+|"+$/g, "").toUpperCase());
+      const tpIdx = headerCols.indexOf("TIME_PERIOD");
+      const valIdx = headerCols.indexOf("OBS_VALUE");
+      const periodCol = tpIdx >= 0 ? tpIdx : 7;
+      const obsCol = valIdx >= 0 ? valIdx : 8;
       for (const line of lines.slice(1)) {
         const cols = line.split(",");
-        const period = cols[7]?.trim();
-        const val = Number(cols[8]);
+        const period = cols[periodCol]?.trim().replace(/^"+|"+$/g, "");
+        const val = Number(cols[obsCol]?.trim().replace(/^"+|"+$/g, ""));
         if (period && Number.isFinite(val)) obs.set(period, val);
       }
     } else {
@@ -227,7 +239,12 @@ export const macroCpiAdapter: PrimaryAdapter = {
     const priorMonthIndex = obs.get("2026-10");
     const latestPeriod = Array.from(obs.keys()).sort().pop() ?? "none";
 
-    if (yearAgoIndex === undefined || priorMonthIndex === undefined) {
+    if (
+      yearAgoIndex === undefined ||
+      priorMonthIndex === undefined ||
+      !(priorMonthIndex > 0) ||
+      !(yearAgoIndex > 0)
+    ) {
       ctx.logFriction({
         adapterId: this.id,
         marketAddress: market.address,

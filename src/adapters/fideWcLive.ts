@@ -18,11 +18,10 @@ export interface ParsedFideMatchState {
  */
 export function parseFideMatchPgn(pgn: string): ParsedFideMatchState {
   const games = pgn.split(/\n\s*\n(?=\[Event\s)/);
-  let completedGames = 0;
-  let gukeshScore = 0;
-  let sindarovScore = 0;
-  let lastRound = 0;
+  const byRound = new Map<number, { gukeshPts: number; sindarovPts: number }>();
   let game1White: "sindarov" | "gukesh" = "gukesh";
+  let game1WhiteFromRound1 = false;
+  let game1WhiteInferred = false;
 
   for (const g of games) {
     const white = (g.match(/\[White\s+"([^"]+)"\]/i)?.[1] ?? "").toLowerCase();
@@ -34,34 +33,59 @@ export function parseFideMatchPgn(pgn: string): ParsedFideMatchState {
       (white.includes("gukesh") && black.includes("sindarov")) ||
       (white.includes("sindarov") && black.includes("gukesh"));
     if (!involvesPair) continue;
+    if (!Number.isInteger(round) || round < 1 || round > 14) continue;
 
     const roundWhite: "sindarov" | "gukesh" = white.includes("sindarov") ? "sindarov" : "gukesh";
+    const other: "sindarov" | "gukesh" = roundWhite === "gukesh" ? "sindarov" : "gukesh";
     if (round === 1) {
       game1White = roundWhite;
-    } else if (round > 1 && round <= 7 && lastRound === 0) {
-      // Infer Game 1 White from parity of any observed round 1..7
-      game1White = round % 2 === 1 ? roundWhite : roundWhite === "gukesh" ? "sindarov" : "gukesh";
+      game1WhiteFromRound1 = true;
+      game1WhiteInferred = true;
+    } else if (!game1WhiteFromRound1 && !game1WhiteInferred) {
+      // Infer Game 1 White from any round 1..14 using official FIDE color-swap parity (swap at Game 8)
+      if (round <= 7) {
+        game1White = round % 2 === 1 ? roundWhite : other;
+      } else {
+        game1White = round % 2 === 0 ? roundWhite : other;
+      }
+      game1WhiteInferred = true;
     }
 
     if (result !== "1-0" && result !== "0-1" && result !== "1/2-1/2") continue;
-
-    completedGames += 1;
-    if (round > lastRound) lastRound = round;
+    if (byRound.has(round)) continue;
 
     const gukeshWhite = white.includes("gukesh");
+    let gukeshPts = 0;
+    let sindarovPts = 0;
     if (result === "1/2-1/2") {
-      gukeshScore += 0.5;
-      sindarovScore += 0.5;
+      gukeshPts = 0.5;
+      sindarovPts = 0.5;
     } else if (result === "1-0") {
-      if (gukeshWhite) gukeshScore += 1;
-      else sindarovScore += 1;
+      if (gukeshWhite) gukeshPts = 1;
+      else sindarovPts = 1;
     } else if (result === "0-1") {
-      if (gukeshWhite) sindarovScore += 1;
-      else gukeshScore += 1;
+      if (gukeshWhite) sindarovPts = 1;
+      else gukeshPts = 1;
     }
+    byRound.set(round, { gukeshPts, sindarovPts });
   }
 
-  return { completedGames, gukeshScore, sindarovScore, lastRound, game1White };
+  let gukeshScore = 0;
+  let sindarovScore = 0;
+  let lastRound = 0;
+  for (const [round, pts] of byRound.entries()) {
+    gukeshScore += pts.gukeshPts;
+    sindarovScore += pts.sindarovPts;
+    if (round > lastRound) lastRound = round;
+  }
+
+  return {
+    completedGames: byRound.size,
+    gukeshScore,
+    sindarovScore,
+    lastRound,
+    game1White,
+  };
 }
 
 export const fideWcLiveAdapter: PrimaryAdapter = {
@@ -137,7 +161,19 @@ export const fideWcLiveAdapter: PrimaryAdapter = {
       const tourJson = (await tourRes.json()) as {
         rounds?: Array<{ id: string; name: string; finished?: boolean }>;
       };
-      const finishedRounds = (tourJson.rounds ?? []).filter((r) => r.finished);
+      const finishedRounds = (tourJson.rounds ?? []).filter((r) => {
+        if (!r.finished) return false;
+        const name = (r.name ?? "").toLowerCase();
+        if (/rest\s*day|opening|closing|ceremony|tiebreak|rapid|blitz|armageddon/i.test(name)) {
+          return false;
+        }
+        const roundMatch = name.match(/(?:round|game)\s*(\d+)/i) ?? name.match(/\b(\d+)\b/);
+        if (roundMatch) {
+          const num = Number(roundMatch[1]);
+          return Number.isInteger(num) && num >= 1 && num <= 14;
+        }
+        return true;
+      });
       expectedFinishedRounds = finishedRounds.length;
 
       // Fetch finished rounds sequentially to avoid Lichess 429s; FAIL CLOSED if ANY round fails!
@@ -217,9 +253,21 @@ export const fideWcLiveAdapter: PrimaryAdapter = {
       });
       return [];
     }
-    const unchangedGames = prevState?.lastNumericValue === state.completedGames;
+    const sameGameCount = prevState?.lastNumericValue === state.completedGames;
     const strictlyNewGameCompleted =
       prevState?.lastNumericValue !== undefined && state.completedGames > prevState.lastNumericValue;
+    const firstObservedAt =
+      !prevState || strictlyNewGameCompleted
+        ? new Date(ctx.nowMs).toISOString()
+        : prevState.firstObservedAt ?? prevState.updatedAt;
+    const firstObservedMs = Date.parse(firstObservedAt);
+    const recentlyObservedNewGame =
+      sameGameCount &&
+      Boolean(prevState?.firstObservedAt) &&
+      Number.isFinite(firstObservedMs) &&
+      ctx.nowMs - firstObservedMs <= 6 * 3_600_000;
+    const isFreshGameUpdate = strictlyNewGameCompleted || recentlyObservedNewGame;
+    const unchangedGames = sameGameCount && !recentlyObservedNewGame;
 
     const markov = computeFideWorldChampionshipMarkov({
       gukeshScore: state.gukeshScore,
@@ -229,6 +277,9 @@ export const fideWcLiveAdapter: PrimaryAdapter = {
     });
 
     const isGame8Market = /game\s*8/i.test(market.question);
+    if (isGame8Market && state.completedGames > 8) {
+      return [];
+    }
     const wantsStrictLead = /strictly more|strictly ahead|more points than/i.test(market.question);
     const derivedYesPct = isGame8Market
       ? wantsStrictLead
@@ -242,12 +293,16 @@ export const fideWcLiveAdapter: PrimaryAdapter = {
     const asOfDate = nowIso.slice(0, 10);
 
     // Check draw-rate sensitivity robustness: abstain (REVIEW) if direction flips across 55%..80% draw rates
-    const sensProbs = markov.sensitivityByDrawRate.map((s) =>
-      isGame8Market ? s.probSindarovLeadsG8Pct : s.probDecidedG14Pct,
-    );
+    const pickSensProb = (s: (typeof markov.sensitivityByDrawRate)[number]): number =>
+      isGame8Market
+        ? wantsStrictLead
+          ? s.probSindarovLeadsG8Pct
+          : s.probSindarovLeadsOrTiedG8Pct
+        : s.probDecidedG14Pct;
+    const sensProbs = markov.sensitivityByDrawRate.map(pickSensProb);
     const allSameSide = sensProbs.every((p) => (direction === "YES" ? p > marketYesPct : p < marketYesPct));
     const sensText = markov.sensitivityByDrawRate
-      .map((s) => `d=${Math.round(s.drawRate * 100)}%:${isGame8Market ? s.probSindarovLeadsG8Pct : s.probDecidedG14Pct}%`)
+      .map((s) => `d=${Math.round(s.drawRate * 100)}%:${pickSensProb(s)}%`)
       .join(", ");
 
     ctx.stateStore.set({
@@ -256,6 +311,7 @@ export const fideWcLiveAdapter: PrimaryAdapter = {
       payloadHash: sha1Short(`${state.completedGames}-${state.gukeshScore}-${state.sindarovScore}`),
       lastNumericValue: state.completedGames,
       lastAsOfDate: asOfDate,
+      firstObservedAt,
       updatedAt: nowIso,
     });
 
@@ -271,12 +327,12 @@ export const fideWcLiveAdapter: PrimaryAdapter = {
         language: "en",
         retrievedAt: nowIso,
         factText:
-          `Completed FIDE World Championship 2026 PGN (${state.completedGames} completed games: Gukesh ${state.gukeshScore} – ${state.sindarovScore} Sindarov; Game 1 White=${state.game1White}) ` +
-          `fed into exact Elo+Color DP Markov model (Sindarov ${markov.sindarovElo} vs Gukesh ${markov.gukeshElo}, +35 Elo White, FIDE G7/G8 color swap) yields ` +
+          `Completed FIDE World Championship 2026 PGN (${state.completedGames} completed games: Gukesh ${state.gukeshScore} – ${state.sindarovScore} Sindarov; Game 1 White=${state.game1White}). ` +
+          `Exact Elo+Color DP Markov model (Sindarov ${markov.sindarovElo} vs Gukesh ${markov.gukeshElo}, +35 Elo White, FIDE G7/G8 color swap) computes ` +
           (isGame8Market
-            ? `P(Sindarov ${wantsStrictLead ? "strictly ahead (>4.0)" : "ahead or tied (>=4.0)"} after Game 8) = ${derivedYesPct}%`
-            : `P(match decided in <=14 games, >=7.5 pts, no tiebreaks) = ${derivedYesPct}%`) +
-          ` vs market ${marketYesPct}% (${edgePp >= 0 ? "+" : ""}${edgePp} pp; draw-rate sensitivity: ${sensText}).`,
+            ? `after-Game-8 probability for Sindarov ${wantsStrictLead ? "strictly ahead, >4.0 pts" : "ahead or tied, >=4.0 pts"}: ${derivedYesPct}%`
+            : `match-decided-in-14-games probability, >=7.5 pts with no tiebreaks: ${derivedYesPct}%`) +
+          ` (draw-rate sensitivity: ${sensText}).`,
         numericValue: state.completedGames,
         unit: "completed_games",
         asOfDate,
@@ -297,7 +353,7 @@ export const fideWcLiveAdapter: PrimaryAdapter = {
           derivedYesPct,
           marketYesPct,
           directionRobustAcrossDrawRates: String(allSameSide),
-          freshLeadingIndicator: strictlyNewGameCompleted ? 1 : 0,
+          freshLeadingIndicator: isFreshGameUpdate ? 1 : 0,
           forceReview: 1,
           forceReviewReason: unchangedGames
             ? "Completed game count unchanged since last check; waiting for next game completion."

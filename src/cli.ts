@@ -126,8 +126,10 @@ async function main(): Promise<void> {
 
     case "autopilot": {
       const isDry = has("dry");
-      const interval = Number(arg("interval") ?? 15);
-      const maxPerCycle = Number(arg("max-per-cycle") ?? 2);
+      const rawInterval = Number(arg("interval") ?? 15);
+      const interval = Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : 15;
+      const rawMaxPerCycle = Number(arg("max-per-cycle") ?? 2);
+      const maxPerCycle = Number.isFinite(rawMaxPerCycle) && rawMaxPerCycle > 0 ? rawMaxPerCycle : 2;
       const autopilot = new CatalystClockAutopilot(config, client, pipeline, {
         onCycleLog: (summary) => {
           console.log(
@@ -181,7 +183,23 @@ async function main(): Promise<void> {
         return;
       }
 
-      console.log(`Starting persistent daemon (background: ${interval}m | burst: 10s | max/cycle: ${maxPerCycle} | reserve: 2/5 hourly slots for bursts). Press Ctrl+C to stop.\n`);
+      console.log(`Starting persistent daemon (background: ${interval}m | burst: 5s | max/cycle: ${maxPerCycle} | reserve: 2/5 hourly slots for bursts). Press Ctrl+C to stop.\n`);
+      process.on("unhandledRejection", (reason) => {
+        console.error(
+          `[${new Date().toISOString()}] FATAL unhandledRejection:`,
+          reason instanceof Error ? reason.stack ?? reason.message : String(reason),
+        );
+        autopilot.stop();
+        process.exit(1);
+      });
+      process.on("uncaughtException", (err) => {
+        console.error(
+          `[${new Date().toISOString()}] FATAL uncaughtException:`,
+          err.stack ?? err.message,
+        );
+        autopilot.stop();
+        process.exit(1);
+      });
       autopilot.start({
         backgroundIntervalMinutes: interval,
         maxSubmitPerCycle: maxPerCycle,
@@ -189,11 +207,13 @@ async function main(): Promise<void> {
         keepAlive: true,
       });
       await new Promise<void>((resolve) => {
-        process.on("SIGINT", () => {
-          console.log("\nStopping Autopilot cleanly...");
+        const shutdown = (sig: string) => {
+          console.log(`\nReceived ${sig} — stopping Autopilot cleanly...`);
           autopilot.stop();
           resolve();
-        });
+        };
+        process.once("SIGINT", () => shutdown("SIGINT"));
+        process.once("SIGTERM", () => shutdown("SIGTERM"));
       });
       return;
     }

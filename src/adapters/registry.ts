@@ -3,7 +3,8 @@ import { bcbFocusIpcaAdapter } from "./bcbFocusIpca.js";
 import { eiaNatgasAdapter } from "./eiaNatgas.js";
 import { fideWcLiveAdapter } from "./fideWcLive.js";
 import { ietfDatatrackerAdapter } from "./ietfDatatracker.js";
-import { macroCpiAdapter } from "./macroCpi.js";
+// Disabled until 2026 Eurostat/ECB HICP series data exists (currently stuck at 2025-12)
+// import { macroCpiAdapter } from "./macroCpi.js";
 import { nwsWeatherAdapter } from "./nwsWeather.js";
 import { openf1AbuDhabiAdapter } from "./openf1AbuDhabi.js";
 import { pegelonlineAdapter } from "./pegelonline.js";
@@ -29,7 +30,8 @@ export const DEFAULT_PRIMARY_ADAPTERS: PrimaryAdapter[] = [
   ietfDatatrackerAdapter,
   softwareReleasesAdapter,
   wikipediaStatsAdapter,
-  macroCpiAdapter,
+  // Disabled until 2026 Eurostat/ECB HICP series data exists (currently stuck at 2025-12)
+  // macroCpiAdapter,
   openf1AbuDhabiAdapter,
   fideWcLiveAdapter,
 ];

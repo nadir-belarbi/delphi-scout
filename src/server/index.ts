@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import http, { type Server } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,33 +42,50 @@ export function createControlDeckServer(options?: {
   const autopilot = new CatalystClockAutopilot(config, client, pipeline);
   const ctx: ApiContext = { config, client, pipeline, autopilot, friction, evidenceLog };
 
-  const server = http.createServer(async (req, res) => {
-    const hostHeader = req.headers.host ?? `${cfg.host}:${cfg.port}`;
-    const url = new URL(req.url ?? "/", `http://${hostHeader}`);
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      try {
+        const url = new URL(req.url ?? "/", `http://${cfg.host}:${cfg.port}`);
 
-    if (await handleApiRoute(req, res, url, ctx)) {
-      return;
-    }
+        if (await handleApiRoute(req, res, url, ctx)) {
+          return;
+        }
 
-    // Serve static files from ./public/ safely (prevent directory traversal)
-    const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
-    const safeTarget = path.resolve(PUBLIC_DIR, relPath);
-    if (!safeTarget.startsWith(PUBLIC_DIR) || !existsSync(safeTarget)) {
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Not found");
-      return;
-    }
+        // Serve static files from ./public/ safely (prevent directory traversal & prefix collision)
+        const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+        const safeTarget = path.resolve(PUBLIC_DIR, relPath);
+        const insidePublic =
+          safeTarget === PUBLIC_DIR || safeTarget.startsWith(PUBLIC_DIR + path.sep);
+        const isRegularFile = insidePublic && existsSync(safeTarget) && statSync(safeTarget).isFile();
+        if (!isRegularFile) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Not found");
+          return;
+        }
 
-    const ext = path.extname(safeTarget).toLowerCase();
-    const contentType = MIME_MAP[ext] ?? "application/octet-stream";
-    try {
-      const content = readFileSync(safeTarget);
-      res.writeHead(200, { "Content-Type": contentType, "Cache-Control": "no-cache" });
-      res.end(content);
-    } catch {
-      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Failed to read static asset");
-    }
+        const ext = path.extname(safeTarget).toLowerCase();
+        const contentType = MIME_MAP[ext] ?? "application/octet-stream";
+        try {
+          const content = readFileSync(safeTarget);
+          res.writeHead(200, { "Content-Type": contentType, "Cache-Control": "no-cache" });
+          res.end(content);
+        } catch {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Failed to read static asset");
+        }
+      } catch (err) {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              error: err instanceof Error ? err.message : "Internal server error",
+            }),
+          );
+        } else {
+          res.end();
+        }
+      }
+    })();
   });
 
   return { server, ctx };
@@ -109,9 +126,21 @@ export async function startControlDeckServer(options?: {
 
 const currentFile = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFile)) {
+  process.on("unhandledRejection", (reason) => {
+    console.error(
+      `[${new Date().toISOString()}] Control Deck unhandledRejection:`,
+      reason instanceof Error ? reason.stack ?? reason.message : String(reason),
+    );
+  });
   startControlDeckServer()
-    .then(({ url, ctx }) => {
+    .then(({ url, ctx, close }) => {
       const pub = ctx.config.getPublic();
+      const shutdown = (sig: string) => {
+        console.log(`\nReceived ${sig} — shutting down Control Deck cleanly...`);
+        void close().finally(() => process.exit(0));
+      };
+      process.once("SIGINT", () => shutdown("SIGINT"));
+      process.once("SIGTERM", () => shutdown("SIGTERM"));
       console.log("");
       console.log("  ╔══════════════════════════════════════════════════════════════╗");
       console.log("  ║       TRILINGUAL EVIDENCE SCOUT — DELPHI CONTROL DECK        ║");

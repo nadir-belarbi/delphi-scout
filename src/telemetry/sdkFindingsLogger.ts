@@ -45,6 +45,11 @@ export function sanitizeFindingText(
   let cleaned = value
     .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
     .replace(/\bdlph_[A-Za-z0-9_-]+/g, "dlph_[REDACTED]")
+    .replace(/\bgsk_[A-Za-z0-9_-]+/g, "gsk_[REDACTED]")
+    .replace(/\btvly-[A-Za-z0-9_-]+/g, "tvly-[REDACTED]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]+/g, "github_pat_[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, "AIza[REDACTED]")
+    .replace(/\bAQ\.[A-Za-z0-9._-]{16,}/g, "AQ.[REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]+/g, "sk-[REDACTED]")
     .replace(/\b0x[0-9a-fA-F]{64}\b/g, "0x[REDACTED_KEY]")
     .replace(/[\r\n]+/g, " ")

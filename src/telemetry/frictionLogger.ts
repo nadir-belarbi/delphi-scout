@@ -18,6 +18,7 @@ export interface TelemetrySummary {
 }
 
 const SLOW_THRESHOLD_MS = 1500;
+const MAX_FRICTION_EVENTS = 5000;
 
 export class FrictionLogger {
   private readonly logPath: string;
@@ -40,7 +41,10 @@ export class FrictionLogger {
     if (!existsSync(this.logPath)) return;
     try {
       const raw = readFileSync(this.logPath, "utf8");
-      const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      const lines = raw
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0)
+        .slice(-MAX_FRICTION_EVENTS);
       this.events = lines
         .map((line) => {
           try {
@@ -105,6 +109,9 @@ export class FrictionLogger {
     };
 
     this.events.push(event);
+    if (this.events.length > MAX_FRICTION_EVENTS) {
+      this.events.splice(0, this.events.length - MAX_FRICTION_EVENTS);
+    }
     try {
       this.ensureDir();
       appendFileSync(this.logPath, `${JSON.stringify(event)}\n`, "utf8");

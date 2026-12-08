@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { resolveProjectPath, type ConfigStore } from "../config.js";
 import { evaluateMarketGuard, validateEvidenceUrls } from "../gatekeeper/marketGuard.js";
 import { assertNeutralEvidenceNote } from "../mining/noteComposer.js";
-import type { FrictionLogger } from "../telemetry/frictionLogger.js";
+import { FrictionLogger } from "../telemetry/frictionLogger.js";
 import {
   sanitizeFindingText,
   SdkFindingsLogger,
@@ -66,15 +67,39 @@ export function normalizeCompetitionMarket(raw: Record<string, unknown>): Compet
     : undefined;
 
   let yes = 0.5;
-  if (rawOdds && typeof rawOdds.yes === "number" && Number.isFinite(rawOdds.yes)) {
+  if (rawOdds !== undefined) {
+    if (
+      typeof rawOdds.yes !== "number" ||
+      !Number.isFinite(rawOdds.yes) ||
+      rawOdds.yes < 0 ||
+      rawOdds.yes > 100
+    ) {
+      return null;
+    }
     yes = rawOdds.yes > 1 ? rawOdds.yes / 100 : rawOdds.yes;
-  } else if (spotProbs && typeof spotProbs[0] === "number" && Number.isFinite(spotProbs[0])) {
+  } else if (spotProbs !== undefined && spotProbs.length > 0) {
+    if (
+      typeof spotProbs[0] !== "number" ||
+      !Number.isFinite(spotProbs[0]) ||
+      spotProbs[0] < 0 ||
+      spotProbs[0] > 100
+    ) {
+      return null;
+    }
     yes = spotProbs[0] > 1 ? spotProbs[0] / 100 : spotProbs[0];
   }
   yes = Math.max(0, Math.min(1, yes));
 
   let no = Number((1 - yes).toFixed(4));
-  if (rawOdds && typeof rawOdds.no === "number" && Number.isFinite(rawOdds.no)) {
+  if (rawOdds && rawOdds.no !== undefined) {
+    if (
+      typeof rawOdds.no !== "number" ||
+      !Number.isFinite(rawOdds.no) ||
+      rawOdds.no < 0 ||
+      rawOdds.no > 100
+    ) {
+      return null;
+    }
     no = rawOdds.no > 1 ? rawOdds.no / 100 : rawOdds.no;
   }
 
@@ -141,9 +166,14 @@ export function normalizeCompetitionMarket(raw: Record<string, unknown>): Compet
   };
 }
 
+const MAX_CACHED_SUBMISSIONS = 2000;
+const MAX_CACHED_LOCAL_LOGS = 2000;
+const MAX_SEEN_IDEMPOTENCY_KEYS = 2000;
+
 export class DelphiScoutClient {
   public readonly simulator: DemoDelphiSimulator;
   private readonly fetchFn: typeof fetch;
+  private readonly maxRetries: number;
   private readonly sdkFindings: SdkFindingsLogger | null;
   private cachedMarkets: CompetitionMarket[] = [];
   private cachedLimits: EvidenceLimits | null = null;
@@ -152,16 +182,21 @@ export class DelphiScoutClient {
   private readonly cachedLocalLogs: EvidenceLogEntry[] = [];
   private readonly seenIdempotencyKeys = new Set<string>();
 
+  private readonly friction: FrictionLogger;
+
   constructor(
     private readonly config: ConfigStore,
-    private readonly friction: FrictionLogger,
+    friction?: FrictionLogger,
     options?: {
       fetch?: typeof fetch;
+      maxRetries?: number;
       simulator?: DemoDelphiSimulator;
       sdkFindings?: SdkFindingsLogger;
     },
   ) {
+    this.friction = friction ?? new FrictionLogger(config.getInternal().frictionLogPath);
     this.fetchFn = options?.fetch ?? ((...a) => fetch(...a));
+    this.maxRetries = options?.maxRetries ?? (options?.fetch ? 0 : 2);
     this.simulator = options?.simulator ?? new DemoDelphiSimulator();
     this.sdkFindings =
       options?.sdkFindings ??
@@ -170,6 +205,60 @@ export class DelphiScoutClient {
         : new SdkFindingsLogger(
             resolveProjectPath(process.env.DELPHI_SDK_FINDINGS_LOG || "logs/sdk-findings.jsonl"),
           ));
+    this.hydrateLocalLogsFromDisk();
+  }
+
+  private hydrateLocalLogsFromDisk(): void {
+    const logPath = this.config.getInternal().evidenceLogPath;
+    if (!logPath || !existsSync(logPath)) return;
+    try {
+      const lines = readFileSync(logPath, "utf8")
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0)
+        .slice(-MAX_CACHED_LOCAL_LOGS);
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line) as EvidenceLogEntry;
+          if (parsed && typeof parsed.marketAddress === "string") {
+            this.pushCachedLocalLog(parsed);
+            if (parsed.idempotencyKey) {
+              this.rememberIdempotencyKey(parsed.idempotencyKey);
+            }
+          }
+        } catch {
+          // skip corrupt JSONL line
+        }
+      }
+    } catch {
+      // resilient if log file is unreadable
+    }
+  }
+
+  private cacheSubmission(sub: Submission): void {
+    if (this.cachedSubmissions.has(sub.id)) {
+      this.cachedSubmissions.delete(sub.id);
+    } else if (this.cachedSubmissions.size >= MAX_CACHED_SUBMISSIONS) {
+      const oldestKey = this.cachedSubmissions.keys().next().value;
+      if (oldestKey !== undefined) this.cachedSubmissions.delete(oldestKey);
+    }
+    this.cachedSubmissions.set(sub.id, sub);
+  }
+
+  private pushCachedLocalLog(entry: EvidenceLogEntry): void {
+    this.cachedLocalLogs.push(entry);
+    if (this.cachedLocalLogs.length > MAX_CACHED_LOCAL_LOGS) {
+      this.cachedLocalLogs.splice(0, this.cachedLocalLogs.length - MAX_CACHED_LOCAL_LOGS);
+    }
+  }
+
+  private rememberIdempotencyKey(key: string): void {
+    if (this.seenIdempotencyKeys.has(key)) {
+      this.seenIdempotencyKeys.delete(key);
+    } else if (this.seenIdempotencyKeys.size >= MAX_SEEN_IDEMPOTENCY_KEYS) {
+      const oldestKey = this.seenIdempotencyKeys.values().next().value;
+      if (oldestKey !== undefined) this.seenIdempotencyKeys.delete(oldestKey);
+    }
+    this.seenIdempotencyKeys.add(key);
   }
 
   private recordSdkFinding(input: SdkFindingInput): void {
@@ -219,20 +308,47 @@ export class DelphiScoutClient {
     }
 
     const started = Date.now();
-    let res: Response;
-    try {
-      res = await this.fetchFn(url.toString(), {
-        method,
-        body: opts?.body,
-        signal: AbortSignal.timeout(20_000),
-        headers: {
-          Authorization: `Bearer ${cfg.apiKey}`,
-          Accept: "application/json",
-          ...this.buildAgentHeaders(),
-          ...opts?.headers,
-        },
-      });
-    } catch (err) {
+    const canRetry =
+      this.maxRetries > 0 &&
+      (method.toUpperCase() === "GET" || Boolean(opts?.headers?.["Idempotency-Key"]));
+    const maxAttempts = canRetry ? this.maxRetries + 1 : 1;
+    let res: Response | null = null;
+    let lastNetErr: unknown = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (attempt > 0) {
+        const retryAfterHeader = res ? parseHeaderNumber(res.headers.get("Retry-After")) : undefined;
+        const backoffMs =
+          retryAfterHeader && retryAfterHeader > 0
+            ? Math.min(10_000, retryAfterHeader * 1000)
+            : Math.min(5_000, 400 * 2 ** (attempt - 1));
+        await new Promise((r) => setTimeout(r, backoffMs));
+      }
+      try {
+        res = await this.fetchFn(url.toString(), {
+          method,
+          body: opts?.body,
+          signal: AbortSignal.timeout(15_000),
+          headers: {
+            Authorization: `Bearer ${cfg.apiKey}`,
+            Accept: "application/json",
+            ...this.buildAgentHeaders(),
+            ...opts?.headers,
+          },
+        });
+        lastNetErr = null;
+        if (attempt + 1 < maxAttempts && (res.status === 429 || res.status >= 500)) {
+          continue;
+        }
+        break;
+      } catch (err) {
+        res = null;
+        lastNetErr = err;
+        if (attempt + 1 < maxAttempts) continue;
+      }
+    }
+
+    if (!res) {
       this.recordSdkFinding({
         marketId: opts?.marketId ?? null,
         endpoint: path,
@@ -241,9 +357,9 @@ export class DelphiScoutClient {
         latencyMs: Date.now() - started,
         rateLimitError: null,
         schemaError: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: lastNetErr instanceof Error ? lastNetErr.message : String(lastNetErr),
       });
-      throw err;
+      throw lastNetErr instanceof Error ? lastNetErr : new Error(String(lastNetErr));
     }
     const latencyMs = Date.now() - started;
 
@@ -284,7 +400,9 @@ export class DelphiScoutClient {
       const safeErrorMessage =
         sanitizeFindingText(message, cfg.apiKey ? [cfg.apiKey] : undefined) ?? `HTTP ${res.status}`;
       const retryable =
-        typeof errObj?.retryable === "boolean" ? errObj.retryable : res.status >= 500;
+        typeof errObj?.retryable === "boolean"
+          ? errObj.retryable
+          : res.status === 429 || res.status >= 500;
       const retryAfterSeconds =
         typeof errObj?.retryAfterSeconds === "number"
           ? errObj.retryAfterSeconds
@@ -336,7 +454,7 @@ export class DelphiScoutClient {
       throw new DelphiApiError(
         res.status,
         code,
-        message,
+        safeErrorMessage,
         retryable,
         retryAfterSeconds,
         field,
@@ -363,6 +481,7 @@ export class DelphiScoutClient {
       schemaEdgeCase,
     });
 
+    const isNonJsonOk = rawText.trim().length > 0 && !json;
     this.recordSdkFinding({
       marketId: opts?.marketId ?? null,
       endpoint: path,
@@ -372,9 +491,22 @@ export class DelphiScoutClient {
       rateLimitError:
         rlRemaining !== undefined && rlRemaining === 0 ? "RateLimit-Remaining=0" : null,
       schemaError:
-        schemaEdgeCase ?? (rawText.trim().length > 0 && !json ? "non_json_ok_response" : null),
-      error: null,
+        schemaEdgeCase ?? (isNonJsonOk ? "non_json_ok_response" : null),
+      error: isNonJsonOk ? `Non-JSON HTTP ${res.status} response` : null,
     });
+
+    if (isNonJsonOk) {
+      throw new DelphiApiError(
+        502,
+        "server_error",
+        `Evidence API returned non-JSON HTTP ${res.status} response: ${rawText.slice(0, 120)}`,
+        true,
+        null,
+        null,
+        meta.requestId,
+        meta,
+      );
+    }
 
     return { data: json as T, meta };
   }
@@ -818,8 +950,8 @@ export class DelphiScoutClient {
         : Array.from(this.cachedSubmissions.values());
       const existingIds = new Set(existingSubmissions.map((s) => s.id));
       const localLogEntries = this.isDemo()
-        ? this.cachedLocalLogs.filter((e) => !e.id || existingIds.has(e.id))
-        : this.cachedLocalLogs;
+        ? this.cachedLocalLogs.filter((e) => e.mode === "demo" && (!e.id || existingIds.has(e.id)))
+        : this.cachedLocalLogs.filter((e) => e.mode === cfg.mode);
 
       const guard = evaluateMarketGuard({
         marketAddress: input.marketAddress,
@@ -831,6 +963,7 @@ export class DelphiScoutClient {
         localLogEntries,
         entryState: this.cachedEntryStates.get(input.marketAddress.toLowerCase()) ?? null,
         limits: this.cachedLimits,
+        isFreshOfficialUpdate: input.isFreshOfficialUpdate,
       });
 
       if (!guard.allowed) {
@@ -847,7 +980,7 @@ export class DelphiScoutClient {
     }
 
     const recordSubmissionCache = (sub: Submission): void => {
-      this.seenIdempotencyKeys.add(idempotencyKey);
+      this.rememberIdempotencyKey(idempotencyKey);
       const hasMarket =
         !input.marketAddress ||
         sub.markets.some(
@@ -870,9 +1003,9 @@ export class DelphiScoutClient {
               },
             ],
       };
-      this.cachedSubmissions.set(sub.id, cachedCopy);
+      this.cacheSubmission(cachedCopy);
       if (input.marketAddress) {
-        this.cachedLocalLogs.push({
+        this.pushCachedLocalLog({
           at: sub.createdAt || new Date().toISOString(),
           kind: "submit",
           mode: cfg.mode,
@@ -946,7 +1079,7 @@ export class DelphiScoutClient {
         this.simulator.listSubmissions(query),
       );
       for (const item of demoRes.data.items) {
-        this.cachedSubmissions.set(item.id, item);
+        this.cacheSubmission(item);
       }
       return demoRes;
     }
@@ -956,9 +1089,43 @@ export class DelphiScoutClient {
       { query, marketId: query?.market },
     );
     for (const item of res.data.items) {
-      this.cachedSubmissions.set(item.id, item);
+      this.cacheSubmission(item);
     }
     return res;
+  }
+
+  /**
+   * Cursor-paginated fetch across all submissions (capped at maxPages, default 10).
+   */
+  async listAllSubmissions(query?: {
+    market?: string;
+    agentId?: string;
+    maxPages?: number;
+  }): Promise<Submission[]> {
+    const maxPages = Math.max(1, Math.min(20, query?.maxPages ?? 10));
+    const all: Submission[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const res = await this.listSubmissions({
+        market: query?.market,
+        agentId: query?.agentId,
+        cursor,
+        limit: 100,
+      });
+      const items = res.data.items ?? [];
+      for (const item of items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          all.push(item);
+        }
+      }
+      const next = res.data.nextCursor;
+      if (!next || next === cursor || items.length === 0) break;
+      cursor = next;
+    }
+    return all;
   }
 
   async retrySubmission(id: string): Promise<EvidenceResult<{ id: string; requestId?: string }>> {
@@ -996,7 +1163,10 @@ export class DelphiScoutClient {
       if (terminal.has(res.data.status) || Date.now() >= deadline) {
         return res;
       }
-      const waitMs = (res.meta.retryAfterSeconds ?? 0) * 1000 || (opts?.defaultIntervalMs ?? 30_000);
+      const waitMs =
+        typeof res.meta.retryAfterSeconds === "number" && res.meta.retryAfterSeconds > 0
+          ? res.meta.retryAfterSeconds * 1000
+          : (opts?.defaultIntervalMs ?? 30_000);
       await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, Math.max(0, deadline - Date.now()))));
     }
   }

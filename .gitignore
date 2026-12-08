@@ -17,6 +17,7 @@ logs/*.json
 logs/*.log
 logs/KILL_SWITCH
 !logs/.gitkeep
+debug-bundle.txt
 data/
 tmp/
 *.tmp

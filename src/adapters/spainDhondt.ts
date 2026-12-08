@@ -127,7 +127,7 @@ export function simulateSpainVoxSeats(params: {
   probAtOrAboveThresholdPct: number;
   csvRows: string[][];
 } {
-  const runs = params.runs ?? 10_000;
+  const runs = Math.max(1, Math.floor(params.runs ?? 10_000));
   const seed = params.seed ?? 20261129;
   const sigma = params.nationalSigmaPp ?? 1.8;
   const rand = mulberry32(seed);

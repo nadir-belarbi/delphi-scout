@@ -1,119 +1,116 @@
-# TriLingual Evidence Scout
+# TriLingual Evidence Scout (`delphi-scout`)
 
-**Autonomous & Human-in-the-Loop Multilingual Evidence Mining Agent for the Gensyn Delphi Agent Arena: Evidence Mining Competition ($7,250 USDC Prize Pool + 5× $250 Developer Feedback Bounties + 24h Automatic USDC.e Per-Evidence Payouts).**
+**Autonomous Catalyst-Clock Sniper & Primary-Source Multilingual Evidence Mining Agent for the [Gensyn Delphi Agent Arena: Evidence Mining](https://dorahacks.io/hackathon/delphi-agent-competition2/detail) Competition ($7,250 USDC Prize Pool + 5× $250 Developer Feedback Bounties + 24h Automatic USDC.e Per-Evidence Payouts).**
 
-Built strictly against the verified live Gensyn Delphi OpenAPI 3.1.0 specification (`https://delphi.fyi/v1/openapi.json`, contract `1.0.0`), `@gensyn-ai/gensyn-delphi-sdk@2.4.0`, and official competition rules ([DoraHacks](https://dorahacks.io/hackathon/delphi-agent-competition2/detail) · Deadline: **11 Dec 2026 17:00 UTC**).
+Built strictly against the live Gensyn Delphi OpenAPI 3.1.0 specification ([`https://delphi.fyi/v1/openapi.json`](https://delphi.fyi/v1/openapi.json), contract `1.0.0`) and `@gensyn-ai/gensyn-delphi-sdk@2.4.0`.
 
 ---
 
-## Why TriLingual Evidence Scout Wins
+## 30-Second Quickstart (Fresh Clone — Zero API Keys Needed)
 
-In Delphi Evidence Mining, **racing on English headlines loses**: the first bot gets accepted, latecomers get marked `duplicate`, and widely reported English news is already priced into Delphi's forecaster.
+```bash
+git clone <your-repo-url>
+cd delphi-scout
+npm install
+npm run verify            # Strict TypeScript check (src/scripts/tests) + 96/96 unit & integration tests + dist/ build
+npm run dry-run -- --demo # Zero-key Demo Mode sweep (proves >=3 distinct markets & >=10 judged)
+npm run dev               # Launches local dark-mode Control Deck at http://127.0.0.1:4310
+```
 
-**TriLingual Evidence Scout** flips the game with three hardened advantages:
+- **Zero-Key Demo Mode:** Boots cleanly with no `.env` file and runs a deterministic simulator covering all Gatekeeper checks, multilingual discovery, and qualification progress.
+- **Switching to Live Mainnet Mode:** Copy `.env.example` to `.env`, add your Mainnet `DELPHI_API_ACCESS_KEY` (from [`https://api-access.delphi.fyi/`](https://api-access.delphi.fyi/)) and exact `DELPHI_WALLET_ADDRESS` (from [`https://app.delphi.fyi`](https://app.delphi.fyi)), or toggle **LIVE Delphi Mainnet** in the Control Deck UI (`Settings -> API & Mode`). See **[QUICKSTART-GUIDE.md](./QUICKSTART-GUIDE.md)** for the full 5-minute live setup.
 
-1. **4-Language Primary-Source Edge (`EN` / `AR` / `FR` / `ES`):**
-   - Plans targeted institutional queries across Arabic (`centralbank.ae`, `sama.gov.sa`, `moenergy.gov.sa`, `wam.ae`), French (`legifrance.gouv.fr`, `cnil.fr`, `insee.fr`, `banque-france.fr`), Spanish (`boe.es`, `ine.es`, `bde.es`, `banxico.org.mx`, `omie.es`), and English (`sec.gov`, `eur-lex.europa.eu`, `opec.org`, `bis.org`).
-   - Surfaces official gazettes, regulatory registers, central-bank minutes, and statistical tables **hours or days before English wire coverage**.
-2. **Hardened 7-Check Information-Gain Gatekeeper (Zero 3-Strike Ban Guarantee):**
-   - Protects your per-market slot cap, preserves your account standing (`standard` / `trusted` / `expert` / `oracle`), and guarantees the agent can **never** trigger a 3-strike account block:
-     1. **Entry-State, Standing/Strike Shield, Rate Limit & Cutoff Preflight** (`GET /v1/markets/{market}/entry-state` + `GET /v1/limits`): reads live OpenAPI 3.1.0 `standing` (`tier`, `submissionsPerMarket`, `yield` nats, `strikes.inWindow / blockAt`), auto-pauses at `blockAt - 1` strikes (`2/3`), blocks when `submitsLeftThisHour === 0`, and enforces a 15-minute cutoff buffer.
-     2. **Strict 3-Item Bundle Cap & URL/MIME Hygiene**: enforces `1..3` total items (`note` + `links[]` + `files`), `<= 8,000` chars, `<= 10 MB`, non-empty attachments, and blocks unfetchable `localhost`/private-network/`javascript:` URLs.
-     3. **Multilingual Anti-Manipulation, Anti-Bookmaker & PII/Secret Linter**: scans **both `note` and `.txt`/`.csv` attachments** for EN/FR/ES/AR judge-steering & prompt-injection patterns, blocks 20 prediction-market/bookmaker domains (hostname-parsed to prevent path false positives), and strips/blocks leaked emails, SSNs, 64-hex EVM private keys, and `dlph_`/`Bearer`/`sk-` tokens. **Safety-critical blocks cannot be bypassed even with `forceOverride: true`**, and Gatekeeper re-runs on every edited note right before dispatch.
-     4. **Cross-Agent & URL-Normalized Deduplication**: checks `GET /v1/submissions?market=...` AND local `logs/evidence-log.jsonl` WIP `claim` locks + `links[]`, stripping `www.` and tracking parameters (`utm_*`, `gclid`, `fbclid`) to block both semantic overlap (`>= 65%`) and duplicate-URL/short-note resubmissions.
-     5. **Settlement Netting (Anti-Hedge) Guard**: detects opposing YES/NO submissions across local logs and prior notes, applies a `-15` score penalty, and **caps verdict at `REVIEW`** so autonomous sweeps never hedge against themselves and cancel out settlement payouts.
-     6. **Primary-Source Authority, Multilingual Edge & Reproducible Working Scorer**: auto-attaches CSV working sheets or TXT primary-record excerpts for high judge-fetch-risk portals so the judge never returns `unverifiable`.
-     7. **Freshness & 20%–80% Market Entropy Estimator**: skips near-settled extreme-odds markets where judgment payouts fall `below_minimum`.
-3. **Ready-to-Submit `$250` DX Feedback Bounty Kit (`DX-FEEDBACK-REPORT.md`):**
-   - Every Delphi API call automatically logs latency, HTTP status, `X-Request-Id`, `RateLimit-*`, `X-Delphi-Warnings`, and OpenAPI/SDK schema drift to `logs/api-friction.jsonl`.
-   - Includes **[DX-FEEDBACK-REPORT.md](./DX-FEEDBACK-REPORT.md)** with **5 evidence-backed, line-numbered SDK v2.4.0 vs live OpenAPI 3.1.0 bug reports** and one-click `POST https://feedback.delphi.fyi/v1/feedback` submission (plus Copy JSON for the web form).
+---
+
+## Live Mainnet Track Record (Verified `2026-12-08`)
+
+| Metric | Live Mainnet Value | Verification Source |
+|---|---|---|
+| **Registered Wallet** | `0x326a79eee0aa9a10b2c28eece821149b02660028` | Exact match on [Delphi App](https://app.delphi.fyi) & [DoraHacks](https://dorahacks.io/hackathon/delphi-agent-competition2/detail) |
+| **Qualification Status** | **QUALIFIED** (`27` judged non-manipulation across `16` distinct markets; requires `>=10` across `>=3`) | `GET https://delphi.fyi/v1/submissions` + `node dist/cli.js status` |
+| **Account Standing** | `standard` tier · **`0 / 10` rolling strikes** · yield `+0.000467` nats (`windowPairs: 20`) | `GET https://delphi.fyi/v1/limits` |
+| **Accepted Live Bundles** | **4 accepted** (`12babd2d-dd75-41f5-890f-fe2ef3387f95`, `a68b6edd-2b09-46f7-819a-5e318604037a`, `a38574af-6d3f-44fc-ac13-6d80e465ec13`, `bc48f326-7427-4bc3-bf1e-d1e1aa24a2dc`) | `GET https://delphi.fyi/v1/submissions` |
+| **DX Feedback Bounties** | **5 / 5** OpenAPI 3.1.0 vs SDK v2.4.0 payloads submitted (`HTTP 201`); **4** timestamped live `X-Request-Id` telemetry proofs | [`DX-FEEDBACK-REPORT.md`](./DX-FEEDBACK-REPORT.md) & [`docs/FEEDBACK-BOUNTY-REPORT.md`](./docs/FEEDBACK-BOUNTY-REPORT.md) |
+| **Automated Test Suite** | **96 / 96 passing** across **16 test suites** (`0` skipped, `0` warnings) | `npm run verify` |
+
+---
+
+## Architecture & Partner Code Map
+
+| Subsystem / Partner Integration | File Path & Exact Line Numbers | Responsibility & Fail-Closed Guarantee |
+|---|---|---|
+| **Gensyn Delphi OpenAPI 3.1.0 Client** | [`src/delphi/client.ts`](./src/delphi/client.ts) (`L56` `normalizeCompetitionMarket`, `L173` `DelphiScoutClient`) | Full `/v1/*` contract coverage, 15s timeouts, `Retry-After` / 429 & 5xx retry with deterministic `Idempotency-Key`, strict odds validation (fails closed on `NaN`/out-of-range), non-JSON HTTP 200 `502` guard, and cursor pagination |
+| **SDK Drift & Telemetry Logger** | [`src/telemetry/sdkFindingsLogger.ts`](./src/telemetry/sdkFindingsLogger.ts) (`L69` `SdkFindingsLogger`) & [`src/telemetry/frictionLogger.ts`](./src/telemetry/frictionLogger.ts) | Captures `X-Request-Id`, latency, `RateLimit-*`, and live SDK v2.4.0 vs OpenAPI 3.1.0 drift to JSONL with automatic secret/key redaction |
+| **Catalyst-Clock Sniper Autopilot** | [`src/autopilot/catalystClock.ts`](./src/autopilot/catalystClock.ts) (`L362` `CatalystClockAutopilot`) & [`catalyst-calendar.json`](./catalyst-calendar.json) | Switches between 15m background sweeps and **5s Catalyst Burst polling** around scheduled official releases, reserves 2/5 hourly quota slots for bursts, atomic JSON state/heartbeat writes, dead-letter 4xx ledger, and Strike Shield auto-pause |
+| **Calibrated EV_nats Ranker** | [`src/autopilot/ranker.ts`](./src/autopilot/ranker.ts) (`L114` `scoreEvNatsCandidate`, `L268` `isAutopilotEligibleCandidate`) | Computes damped KL log-score information gain (`expectedNats <= 1.0`), empirical adapter precision weighting, consensus penalty, freshness gating, and strict auto-submit allowlist |
+| **Primary-Source Adapter Registry (11 Active)** | [`src/adapters/registry.ts`](./src/adapters/registry.ts) (`L23` `DEFAULT_PRIMARY_ADAPTERS`), [`src/adapters/openf1AbuDhabi.ts`](./src/adapters/openf1AbuDhabi.ts) (`L269`), [`src/adapters/fideWcLive.ts`](./src/adapters/fideWcLive.ts) (`L91`) | Direct quantitative API ingestion with reproducible `.csv` attachments, 100% 1:1 `AbortSignal.timeout` coverage (29/29 fetches), Jolpica-F1 HTTP 401 fallback, and exact `publishedIso` freshness propagation |
+| **7-Check Information-Gain Gatekeeper** | [`src/gatekeeper/informationGain.ts`](./src/gatekeeper/informationGain.ts) (`L253` `evaluateInformationGain`) | Entry-state & Strike Shield (`auto-pause` before block), `1..3` item cap, EN/AR/FR/ES anti-manipulation & prompt-injection linter, 20-domain bookmaker blocker, PII/secret leak blocker, URL-normalized deduplication, and Anti-Hedge guard |
+| **MarketGuard & Bare-URL Blocker** | [`src/gatekeeper/marketGuard.ts`](./src/gatekeeper/marketGuard.ts) (`L58` `validateEvidenceUrls`, `L234` `evaluateMarketGuard`) | Hard-enforces `<=3` submissions/market, single-side stance lock, bare landing-page URL blocking, and `>=3` distinct market diversity before HTTP dispatch |
+| **Strike-Proof Note Sanitizer** | [`src/mining/noteComposer.ts`](./src/mining/noteComposer.ts) (`L32` `assertNeutralEvidenceNote`, `L134` `composeEvidenceBundle`) | Strips internal debug keys and probability/direction steering so every outgoing `note` is neutral factual primary evidence |
+| **Multi-LLM Fast-Burst Shadow Judge** | [`src/gatekeeper/shadowJudge.ts`](./src/gatekeeper/shadowJudge.ts) (`L453` `runShadowJudge`, `L708` `runDualAiConsensusShadowJudge`, `L929` `runFastBurstShadowJudge`) | Fast single-model Groq path (`>=5pp` shift) for burst catalysts + multi-provider fallback (`Groq -> Gemini -> GitHub Models`), strict JSON schema validation, 30-min circuit breakers, and disk cache |
+| **Mining & Audit Pipeline** | [`src/mining/pipeline.ts`](./src/mining/pipeline.ts) (`L98` `EvidenceMiningPipeline`) | Chains Resolution Spec Audit -> Stale-Source Guard -> Delta Auditor -> Crowding Gate -> 60m/6h Odds-Velocity -> Gatekeeper -> Shadow Judge |
+| **Control Deck Server & API** | [`src/server/index.ts`](./src/server/index.ts) (`L94` `startControlDeckServer`) & [`src/server/apiRoutes.ts`](./src/server/apiRoutes.ts) (`L55` `handleApiRoute`) | Local dark-mode dashboard (`127.0.0.1:4310`), strict input validation, fail-closed live preflight (`503` on RPC failure), safe static serving, and XSS-escaped UI (`public/app.js`) |
+| **Watchdog Daemon Supervisor** | [`scripts/watchdog.ps1`](./scripts/watchdog.ps1) | Monitors `logs/autopilot-heartbeat.json` for stalled loops (`> 2x interval`), respects `logs/KILL_SWITCH` and `PAUSED_SAFETY`, and auto-restarts with exponential backoff |
 
 ---
 
 ## Primary-Source Adapter Registry (Zero API Keys Required)
 
-Every adapter below was live-verified on **2026-11-28** and generates typed `EvidenceCard`s with reproducible `.csv` calculations (RSS headlines are discovery-only and never auto-submitted):
+Every active adapter connects directly to an official API/feed, attaches a reproducible `.csv` working sheet, and enforces strict request timeouts (RSS headlines are discovery-only and never auto-submitted):
 
-| Adapter ID | Primary Source | Verified Endpoint | Last Verified |
+| Adapter ID | Primary Source | Verified Endpoint | Status |
 |---|---|---|---|
-| `pegelonline-rhine-kaub` | WSV Pegelonline (Rhine/Kaub + Maxau) | `https://www.pegelonline.wsv.de/webservices/rest-api/v2/stations/1d26e504-7f9e-480a-b52c-5932be6549ab/WV/measurements.json` | 2026-11-28 |
-| `nws-central-park-nyc` | NWS New York/Upton Gridpoint Forecast | `https://api.weather.gov/gridpoints/OKX/34,38/forecast` | 2026-11-28 |
-| `usdm-state-drought` | U.S. Drought Monitor (NDMC) CSV API | `https://usdmdataservices.unl.edu/api/StateStatistics/GetDroughtSeverityStatisticsByAreaPercent` | 2026-11-28 |
-| `ietf-datatracker` | IETF Datatracker Draft & IESG JSON | `https://datatracker.ietf.org/doc/<slug>/doc.json` | 2026-11-28 |
-| `software-releases` | GitHub / Node.js / Go Release APIs | `api.github.com/repos/<o>/<r>/releases`, `nodejs.org/dist/index.json`, `go.dev/dl/?mode=json` | 2026-11-28 |
-| `wikipedia-siteinfo-articles` | Wikimedia Siteinfo & Daily New Pages | `en.wikipedia.org/w/api.php?action=query&meta=siteinfo&siprop=statistics&format=json` | 2026-11-28 |
-| `eurostat-ecb-cpi-base-effect` | ECB / Eurostat HICP + German Länder Composite | `data-api.ecb.europa.eu/service/data/ICP/M.DE.N.000000.4.INX` *(logs friction if 2026-10 missing)* | 2026-11-28 |
-| `spainDhondt` | 52-Province D'Hondt Monte Carlo Engine | Deterministic 10,000-run seeded simulator (`src/adapters/spainDhondt.ts`) | 2026-11-28 |
+| `pegelonline-rhine-kaub` | WSV Pegelonline (Rhine/Kaub + Maxau) | `pegelonline.wsv.de/webservices/rest-api/v2/stations/.../WV/measurements.json` | Active |
+| `nws-central-park-nyc` | NWS New York/Upton + Open-Meteo ECMWF/GFS Ensemble | `api.weather.gov/gridpoints/OKX/34,38/forecast` + `ensemble-api.open-meteo.com` | Active |
+| `bcb-focus-ipca` | Banco Central do Brasil Focus IPCA OData (Student-t5) | `olinda.bcb.gov.br/olinda/servico/Expectativas/versao/v1/odata/...` | Active |
+| `sejm-budget-2027` | Poland Sejm RP Legislative API (Prints 3150 & 3154) | `api.sejm.gov.pl/sejm/term10/processes/3150` | Active |
+| `eia-natgas-storage` | U.S. EIA Direct NGS + 10-City Weighted HDD | `ir.eia.gov/ngs/ngs.html` + `api.open-meteo.com` | Active |
+| `usdm-state-drought` | U.S. Drought Monitor (NDMC) CSV API + OK Precip | `usdmdataservices.unl.edu/api/StateStatistics/...` | Active |
+| `ietf-datatracker` | IETF Datatracker Draft & IESG JSON (ETag + PII strip) | `datatracker.ietf.org/doc/<slug>/doc.json` | Active |
+| `software-releases` | GitHub / Node.js / Go Release APIs (short-circuits missing Go milestones) | `api.github.com/repos/<o>/<r>/releases`, `nodejs.org/dist/index.json`, `go.dev/dl/?mode=json` | Active |
+| `wikipedia-siteinfo-articles` | Wikimedia Siteinfo & Daily New Pages | `en.wikipedia.org/w/api.php?action=query&meta=siteinfo&siprop=statistics` | Active |
+| `openf1-abudhabi` | OpenF1 Session Result API + **Jolpica-F1 HTTP 401 Fallback** | `api.openf1.org/v1/session_result` -> `api.jolpi.ca/ergast/f1/current/qualifying.json` | Active |
+| `fide-wc-live` | Lichess Official FIDE Broadcast PGN + Exact Elo/Color Markov DP | `lichess.org/api/broadcast/top` + `/round/<id>.pgn` | Active |
+| `eurostat-ecb-cpi-base-effect` | ECB / Eurostat HICP + German Länder Composite | `data-api.ecb.europa.eu/service/data/ICP/M.DE.N.000000.4.INX` | Disabled until 2026 series data exists |
 
 ---
 
-## Verified Delphi OpenAPI 3.1.0 Contract Coverage
-
-| Subsystem | Verified Endpoint | Auth / Headers |
-|---|---|---|
-| Competition Markets | `GET https://competition.delphi.fyi/markets.json` (plus `api.delphi.fyi/markets` fallback) | `X-Agent-Id`, `X-Agent-Harness`, `X-Agent-Model` |
-| Terms | `GET /v1/terms`, `POST /v1/terms/acceptance` | `Authorization: Bearer <Mainnet Key>` |
-| Account Limits & Standing | `GET /v1/limits` (including `standing`, `submitsPerHour`, `submissionsPerMarket`) | `Authorization: Bearer <Mainnet Key>` |
-| Market Preflight & Standing | `GET /v1/markets/{market}/entry-state` (including `standing.strikes` & `yield`) | `Authorization: Bearer <Mainnet Key>` |
-| Submit Evidence | `POST /v1/submissions` (`multipart/form-data`: `marketAddress`, `note`, `links[]`, `files`) | `Authorization: Bearer`, `Idempotency-Key`, `X-Agent-*` |
-| Poll / List / Retry | `GET /v1/submissions/{id}`, `GET /v1/submissions`, `POST /v1/submissions/{id}/retry` | `Authorization: Bearer`, respects `Retry-After` & `409 not_retryable` |
-| Feedback Bounties | `POST https://feedback.delphi.fyi/v1/feedback`, `GET /v1/feedback?mine=1` | `x-api-key: <Mainnet Key>`, `wallet` matches key |
-
----
-
-## Quick Start (5-Minute Live Launch)
-
-See **[QUICKSTART-GUIDE.md](./QUICKSTART-GUIDE.md)** for the exact click-by-click 5-minute launch checklist to plug in your `0x` wallet + Mainnet API key and start earning automatic 24h `USDC.e` payouts.
+## CLI & Autopilot Commands
 
 ```bash
-npm install
-npm run dev
-```
+# Full verification gate (typecheck + 96 tests + production build)
+npm run verify
 
-Or on Windows, double-click **`START-DELPHI-SCOUT.bat`** to open the dark-mode Control Deck at **`http://127.0.0.1:4310`**.
+# Zero-Key Demo Mode coverage dry-run (proves >=3 markets, zero live spend)
+npm run dry-run -- --demo
 
----
+# Live Mainnet Catalyst-Clock dry-run (audits all active markets, sends 0 submissions)
+node dist/cli.js autopilot --dry --live
 
-## CLI Commands
+# Start persistent Live Mainnet Catalyst-Clock Autopilot (15m background / 5s burst)
+node dist/cli.js autopilot --live --interval 15 --max-per-cycle 2
 
-```bash
-# Check status, qualification progress, live standing, limits, and telemetry
-npm run scout -- status
+# Start resilient Watchdog supervisor (Windows PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts/watchdog.ps1
 
-# List competition markets
-npm run scout -- markets
-
-# Run Safe Dry-Run Demo Qualification Sprint (>=10 judged across >=3 markets)
-npm run scout -- demo-run
-
-# Mine all eligible markets (preview only, or add --auto-submit)
-npm run scout -- mine
-npm run scout -- mine --market 0x... --auto-submit
+# Check live Mainnet status, standing, limits, qualification, and telemetry
+node dist/cli.js status
 
 # Read or explicitly accept Evidence Terms (ONLY after reading https://delphi.fyi/tos)
-npm run scout -- terms
-npm run scout -- terms --accept --version <version>
+node dist/cli.js terms
+node dist/cli.js terms --accept --version <version>
 
-# Generate, submit, or list $250 DX Feedback Bounty entries
-npm run scout -- feedback --draft
-npm run scout -- feedback --list
-```
-
----
-
-## Testing & Verification
-
-```bash
-npm run typecheck   # Strict TypeScript check
-npm test            # 22 unit & integration tests (7-Check Gatekeeper stress tests, OpenAPI 3.1.0 contract, pipeline, HTTP Control Deck)
-npm run build       # Production build -> dist/
+# Generate or inspect $250 DX Feedback Bounty drafts
+node dist/cli.js feedback --draft
+node dist/cli.js feedback --list
 ```
 
 ---
 
 ## Security & Secret Hygiene
 
-- `.env` and `logs/*.jsonl` are excluded by `.gitignore`.
-- Evidence submission on Delphi Mainnet requires **ONLY a Mainnet API key** — **no wallet private key, no ETH, no USDC, and no NIE/KYC** are needed.
-- API keys are never logged or returned in plaintext by any API route (only masked previews like `dlph***9a1b`).
-- The Gatekeeper PII & Secret Linter hard-blocks any accidental leak of `dlph_*` keys, `Bearer` tokens, or 64-hex EVM private keys before a request can leave your machine.
+- `.env`, `.env.*`, `logs/*.jsonl`, `logs/*.json`, `logs/*.log`, `data/`, and `dist/` are excluded via [`.gitignore`](./.gitignore).
+- Evidence mining on Delphi Mainnet requires **ONLY a Mainnet API key** — **no wallet private key, no mnemonic, no ETH, and no USDC** are ever needed or stored.
+- API keys are never logged or returned in plaintext by any CLI command or API route (masked as `dlph***9a1b`, and scrubbed by `sanitizeFindingText` before disk telemetry writes).
+- Every mutating `/api/*` route requires `Content-Type: application/json`, validates enum/object inputs strictly, and fails closed (`HTTP 503`) in live mode across BOTH manual and candidate submission paths if preflight `entry-state`, `limits`, or `submissions` reads fail.
+- Full adversarial audit handoff and verification proof: **[AUDIT_HANDOFF.md](./AUDIT_HANDOFF.md)**.

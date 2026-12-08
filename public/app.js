@@ -242,7 +242,7 @@ function renderMarkets() {
         ? formatUsdc(entry.judgementPotRemainingBaseUnits)
         : `$${m.judgmentPotUsdc.toFixed(2)}`;
       const langs = (m.priorityLanguages || ["en"])
-        .map((l) => `<span class="lang-chip lang-${l}">${l.toUpperCase()}</span>`)
+        .map((l) => `<span class="lang-chip lang-${escapeHtml(l)}">${escapeHtml(String(l).toUpperCase())}</span>`)
         .join("");
 
       return `
@@ -373,7 +373,7 @@ function renderCandidates() {
         <article class="cand-card ${cardClass}">
           <div class="cand-top">
             <div class="cand-tags">
-              <span class="lang-chip lang-${c.language}">${c.language.toUpperCase()}</span>
+              <span class="lang-chip lang-${escapeHtml(c.language)}">${escapeHtml(String(c.language).toUpperCase())}</span>
               <span class="badge badge-cyan">${escapeHtml(c.source.authorityTier.replace("_", " ").toUpperCase())}</span>
               ${adapterBadge}
               ${auditorBadge}
@@ -393,7 +393,7 @@ function renderCandidates() {
           <div class="cand-metrics">
             <span>Shift Est: <strong>+${c.derivedDeltaPp ?? g.estimatedConfidenceDeltaPp} pp</strong></span>
             <span>EV: <strong>$${g.expectedValueUsdc.toFixed(2)}</strong></span>
-            <span>Bundle: <strong>${g.bundleItemCount}/3 items</strong>${c.attachments.length ? ` (+${c.attachments[0].filename})` : ""}</span>
+            <span>Bundle: <strong>${g.bundleItemCount}/3 items</strong>${c.attachments.length ? ` (+${escapeHtml(c.attachments[0].filename)})` : ""}</span>
           </div>
           ${blocksHtml}
           ${warnsHtml}
@@ -435,7 +435,7 @@ function renderSubmissions() {
           : verdict.toLowerCase() === "duplicate" || verdict.toLowerCase() === "manipulation"
             ? "badge-rose"
             : "badge-amber";
-      const bounty = m?.bounty ? `${formatUsdc(m.bounty.amount)} (${m.bounty.state})` : "$0.00";
+      const bounty = m?.bounty ? `${formatUsdc(m.bounty.amount)} (${escapeHtml(m.bounty.state)})` : "$0.00";
       const settle = m?.settlementUpTo ? formatUsdc(m.settlementUpTo) : "--";
       const items = `${sub.note ? 1 : 0} note · ${sub.links.length} link · ${sub.files.length} file`;
       return `
@@ -488,7 +488,7 @@ function openInspectDialog(cand) {
   const g = cand.gatekeeper;
 
   document.getElementById("inspect-meta").innerHTML = `
-    <span class="lang-chip lang-${cand.language}">${cand.language.toUpperCase()}</span>
+    <span class="lang-chip lang-${escapeHtml(cand.language)}">${escapeHtml(String(cand.language).toUpperCase())}</span>
     <span class="badge badge-cyan">Score ${g.totalScore}/100 (${g.verdict})</span>
     <span class="badge badge-violet">Bundle ${g.bundleItemCount}/3 items</span>
     <span class="badge badge-green">Est Shift +${g.estimatedConfidenceDeltaPp} pp · EV $${g.expectedValueUsdc.toFixed(2)}</span>
@@ -625,9 +625,10 @@ document.getElementById("btn-terms").addEventListener("click", async () => {
   try {
     const res = await api("/api/terms");
     state.termsData = res.data;
+    const safeTermsUrl = /^https?:\/\//i.test(String(res.data.url ?? "")) ? String(res.data.url) : "https://delphi.fyi/tos";
     details.innerHTML = `
       <div><strong>Current Version:</strong> <code>${escapeHtml(res.data.version)}</code></div>
-      <div><strong>Terms URL:</strong> <a href="${escapeHtml(res.data.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(res.data.url)}</a></div>
+      <div><strong>Terms URL:</strong> <a href="${escapeHtml(safeTermsUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safeTermsUrl)}</a></div>
       <div><strong>Account Status:</strong> ${
         res.data.acceptedAt
           ? `<span class="badge badge-green">ACCEPTED at ${escapeHtml(res.data.acceptedAt)}</span>`
@@ -736,14 +737,21 @@ document.getElementById("btn-auto-sprint").addEventListener("click", async (e) =
 });
 
 document.getElementById("btn-reset-demo").addEventListener("click", async () => {
-  await api("/api/demo/reset", { method: "POST", body: JSON.stringify({ seed: true }) });
-  showBanner("Safe Dry-Run Demo Simulator reset to initial 2-submission state.", "warn");
-  await refreshAll();
+  try {
+    await api("/api/demo/reset", { method: "POST", body: JSON.stringify({ seed: true }) });
+    showBanner("Safe Dry-Run Demo Simulator reset to initial 2-submission state.", "warn");
+    await refreshAll();
+  } catch (err) {
+    showBanner(err.message, "err");
+  }
 });
 
-document.getElementById("btn-refresh-markets").addEventListener("click", refreshAll);
-document.getElementById("btn-refresh-subs").addEventListener("click", refreshAll);
-document.getElementById("btn-refresh-telemetry").addEventListener("click", refreshAll);
+const safeRefresh = () => {
+  refreshAll().catch((err) => showBanner(err?.message || "Refresh failed", "err"));
+};
+document.getElementById("btn-refresh-markets").addEventListener("click", safeRefresh);
+document.getElementById("btn-refresh-subs").addEventListener("click", safeRefresh);
+document.getElementById("btn-refresh-telemetry").addEventListener("click", safeRefresh);
 document.getElementById("filter-lang").addEventListener("change", renderCandidates);
 document.getElementById("filter-verdict").addEventListener("change", renderCandidates);
 
@@ -816,7 +824,7 @@ function renderAutopilot() {
     badge.textContent = ap.activeBurst ? "BURST ACTIVE" : ap.inProgress ? "SCANNING..." : "AUTOPILOT ON";
     summary.textContent = ap.lastCycle
       ? `Cycle #${ap.lastCycle.cycleNumber}: ${ap.lastCycle.message} (Total auto-submitted: ${ap.totalSubmitted})`
-      : `Sniper active (${ap.backgroundIntervalMinutes}m loop + 10s catalyst bursts).`;
+      : `Sniper active (${ap.backgroundIntervalMinutes}m loop + ${ap.burstPollSeconds || 5}s catalyst bursts).`;
     nextEl.textContent = ap.nextRunAt
       ? `Next scan: ${new Date(ap.nextRunAt).toLocaleTimeString()}`
       : "Running cycle now...";
@@ -888,7 +896,7 @@ document.getElementById("btn-autopilot")?.addEventListener("click", async () => 
         body: JSON.stringify({ intervalMinutes: 15, maxSubmitPerCycle: 2, runImmediately: true }),
       });
       showBanner(
-        "Catalyst-Clock Sniper Autopilot STARTED! Background 15m + 10s Catalyst Bursts + EV_nats ranker + 2/5 burst slot reserve active.",
+        "Catalyst-Clock Sniper Autopilot STARTED! Background 15m + 5s Catalyst Bursts + EV_nats ranker + 2/5 burst slot reserve active.",
         "ok",
       );
     }

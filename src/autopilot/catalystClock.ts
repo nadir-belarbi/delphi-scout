@@ -12,8 +12,10 @@ import { shouldPauseAutoSubmitForStanding } from "../tracker/outcomeLoop.js";
 import type { CompetitionMarket } from "../types.js";
 import {
   computeCycleSubmissionBudget,
+  DUAL_AI_BURST_FAST_TRACK_ADAPTERS,
   isAutopilotEligibleCandidate,
   scoreEvNatsCandidate,
+  VERIFIED_AUTO_SUBMIT_ADAPTERS,
   type RankedEvCandidate,
 } from "./ranker.js";
 
@@ -105,7 +107,7 @@ export class FailedSubmitLedger {
   private records = new Map<string, FailedSubmitRecord>();
 
   constructor(
-    private readonly filePath = path.resolve(process.cwd(), "logs", "failed-submits.json"),
+    private readonly filePath = path.resolve(PROJECT_ROOT, "logs", "failed-submits.json"),
   ) {
     this.load();
   }
@@ -133,7 +135,7 @@ export class FailedSubmitLedger {
       const dir = path.dirname(this.filePath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
       const obj = Object.fromEntries(this.records.entries());
-      const tmpPath = `${this.filePath}.tmp`;
+      const tmpPath = `${this.filePath}.tmp.${process.pid}`;
       writeFileSync(tmpPath, JSON.stringify(obj, null, 2), "utf8");
       try {
         renameSync(tmpPath, this.filePath);
@@ -360,8 +362,10 @@ export function evaluateUpcomingCatalysts(
 export class CatalystClockAutopilot {
   private running = false;
   private inProgress = false;
+  private activeCyclePromise: Promise<AutopilotCycleSummary> | null = null;
+  private initialStrikes: number | null = null;
   private backgroundIntervalMinutes = 15;
-  private burstPollSeconds = 30;
+  private burstPollSeconds = 5;
   private maxSubmitPerCycle = 2;
   private startedAt: string | null = null;
   private nextRunAt: string | null = null;
@@ -379,6 +383,8 @@ export class CatalystClockAutopilot {
   private readonly logPath: string;
   private readonly heartbeatPath: string;
   private readonly killSwitchPath: string;
+  private readonly deltaLogPath: string;
+  private readonly lastSkipLogMs = new Map<string, number>();
   public readonly failedSubmitLedger: FailedSubmitLedger;
   private readonly onCycleLog?: (summary: AutopilotCycleSummary) => void;
 
@@ -393,15 +399,18 @@ export class CatalystClockAutopilot {
       heartbeatPath?: string;
       killSwitchPath?: string;
       failedSubmitsPath?: string;
+      deltaLogPath?: string;
       onCycleLog?: (summary: AutopilotCycleSummary) => void;
     },
   ) {
     this.calendarEvents = options?.calendarEvents ?? loadCatalystCalendar(options?.calendarPath);
-    this.logPath = options?.logPath ?? path.resolve(process.cwd(), "logs", "autopilot-log.jsonl");
+    this.logPath = options?.logPath ?? path.resolve(PROJECT_ROOT, "logs", "autopilot-log.jsonl");
     this.heartbeatPath =
-      options?.heartbeatPath ?? path.resolve(process.cwd(), "logs", "autopilot-heartbeat.json");
+      options?.heartbeatPath ?? path.resolve(PROJECT_ROOT, "logs", "autopilot-heartbeat.json");
     this.killSwitchPath =
-      options?.killSwitchPath ?? path.resolve(process.cwd(), "logs", "KILL_SWITCH");
+      options?.killSwitchPath ?? path.resolve(PROJECT_ROOT, "logs", "KILL_SWITCH");
+    this.deltaLogPath =
+      options?.deltaLogPath ?? path.resolve(PROJECT_ROOT, "logs", "delta-log.jsonl");
     this.failedSubmitLedger = new FailedSubmitLedger(options?.failedSubmitsPath);
     this.onCycleLog = options?.onCycleLog;
   }
@@ -461,18 +470,19 @@ export class CatalystClockAutopilot {
     runImmediately?: boolean;
     keepAlive?: boolean;
   }): AutopilotStatus {
-    if (opts?.backgroundIntervalMinutes !== undefined) {
+    if (opts?.backgroundIntervalMinutes !== undefined && Number.isFinite(opts.backgroundIntervalMinutes)) {
       this.backgroundIntervalMinutes = Math.max(5, Math.min(120, Math.round(opts.backgroundIntervalMinutes)));
     }
-    if (opts?.burstPollSeconds !== undefined) {
-      this.burstPollSeconds = Math.max(15, Math.min(120, Math.round(opts.burstPollSeconds)));
+    if (opts?.burstPollSeconds !== undefined && Number.isFinite(opts.burstPollSeconds)) {
+      this.burstPollSeconds = Math.max(5, Math.min(120, Math.round(opts.burstPollSeconds)));
     }
-    if (opts?.maxSubmitPerCycle !== undefined) {
+    if (opts?.maxSubmitPerCycle !== undefined && Number.isFinite(opts.maxSubmitPerCycle)) {
       this.maxSubmitPerCycle = Math.max(1, Math.min(5, Math.round(opts.maxSubmitPerCycle)));
     }
 
     this.pausedReason = null;
     this.consecutiveErrors = 0;
+    this.initialStrikes = null;
     if (!this.running) {
       this.running = true;
       this.startedAt = new Date().toISOString();
@@ -521,24 +531,30 @@ export class CatalystClockAutopilot {
     try {
       const dir = path.dirname(this.heartbeatPath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      writeFileSync(
-        this.heartbeatPath,
-        JSON.stringify(
-          {
-            at: this.lastHeartbeatAt,
-            running: this.running,
-            status: statusLabel,
-            totalCycles: this.totalCycles,
-            totalSubmitted: this.totalSubmitted,
-            lastSubmittedAt: this.lastSubmittedAt,
-            noSubmitAlert,
-            pausedReason: this.pausedReason,
-          },
-          null,
-          2,
-        ),
-        "utf8",
+      const payload = JSON.stringify(
+        {
+          at: this.lastHeartbeatAt,
+          pid: process.pid,
+          running: this.running,
+          status: statusLabel,
+          backgroundIntervalMinutes: this.backgroundIntervalMinutes,
+          burstPollSeconds: this.burstPollSeconds,
+          totalCycles: this.totalCycles,
+          totalSubmitted: this.totalSubmitted,
+          lastSubmittedAt: this.lastSubmittedAt,
+          noSubmitAlert: noSubmitAlert,
+          pausedReason: this.pausedReason,
+        },
+        null,
+        2,
       );
+      const tmpPath = `${this.heartbeatPath}.tmp.${process.pid}`;
+      writeFileSync(tmpPath, payload, "utf8");
+      try {
+        renameSync(tmpPath, this.heartbeatPath);
+      } catch {
+        writeFileSync(this.heartbeatPath, payload, "utf8");
+      }
     } catch {
       // resilient
     }
@@ -571,7 +587,7 @@ export class CatalystClockAutopilot {
     if (!activeBurst && upcoming[0]) {
       const msUntilBurstStart = Date.parse(upcoming[0].burstStartsAtUtc) - nowMs;
       if (msUntilBurstStart > 0 && msUntilBurstStart < baseMs) {
-        return Math.max(10_000, msUntilBurstStart);
+        return Math.max(5_000, msUntilBurstStart);
       }
     }
 
@@ -581,7 +597,7 @@ export class CatalystClockAutopilot {
 
   private scheduleNext(delayMs: number, keepAlive?: boolean): void {
     if (!this.running) return;
-    const clampedMs = Math.max(10_000, delayMs);
+    const clampedMs = Math.max(5_000, delayMs);
     this.nextRunAt = new Date(Date.now() + clampedMs).toISOString();
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
@@ -630,10 +646,27 @@ export class CatalystClockAutopilot {
     onRateLimit?: (retryAfterSeconds: number) => void;
   }): Promise<AutopilotCycleSummary> {
     const dryRun = Boolean(opts?.dryRun);
-    const nowMs = opts?.nowMs ?? Date.now();
-    if (this.inProgress && this.lastCycle && !dryRun) {
-      return this.lastCycle;
+    if (!dryRun && this.activeCyclePromise) {
+      return this.activeCyclePromise;
     }
+    const promise = this.executeCycle(opts).finally(() => {
+      if (this.activeCyclePromise === promise) {
+        this.activeCyclePromise = null;
+      }
+    });
+    if (!dryRun) {
+      this.activeCyclePromise = promise;
+    }
+    return promise;
+  }
+
+  private async executeCycle(opts?: {
+    dryRun?: boolean;
+    nowMs?: number;
+    onRateLimit?: (retryAfterSeconds: number) => void;
+  }): Promise<AutopilotCycleSummary> {
+    const dryRun = Boolean(opts?.dryRun);
+    const nowMs = opts?.nowMs ?? Date.now();
     this.inProgress = true;
     const startedAt = new Date(nowMs).toISOString();
     this.totalCycles += 1;
@@ -726,8 +759,14 @@ export class CatalystClockAutopilot {
 
         const strikes = limits.standing?.strikes?.inWindow ?? 0;
         const blockAt = limits.standing?.strikes?.blockAt ?? 10;
-        if (strikes >= Math.max(1, blockAt - 1)) {
-          this.pausedReason = `Strike Shield activated (${strikes}/${blockAt} strikes).`;
+        if (this.initialStrikes === null) {
+          this.initialStrikes = strikes;
+        }
+        if (strikes > this.initialStrikes || strikes >= 3 || strikes >= Math.max(1, blockAt - 1)) {
+          this.pausedReason =
+            strikes > this.initialStrikes
+              ? `Strike Shield activated: new strike detected (${strikes} > baseline ${this.initialStrikes}, blockAt=${blockAt}).`
+              : `Strike Shield activated (${strikes}/${blockAt} strikes).`;
           return this.recordCycle({
             cycleNumber,
             mode: cycleMode,
@@ -806,26 +845,36 @@ export class CatalystClockAutopilot {
       }
 
       const priorByMarket = new Map<string, { count: number; dirs: string[] }>();
+      const localDirBySubId = new Map<string, "YES" | "NO">();
+      for (const entry of this.pipeline.evidenceLog.getAll(cfg.mode, 2000)) {
+        if (entry.id && (entry.direction === "yes" || entry.direction === "no")) {
+          localDirBySubId.set(entry.id, entry.direction === "yes" ? "YES" : "NO");
+        }
+      }
       try {
-        const allSubs = (await this.client.listSubmissions({ limit: 100 })).data.items;
+        const allSubs = await this.client.listAllSubmissions();
         for (const s of allSubs) {
           for (const mk of s.markets) {
             // Only ACCEPTED or PENDING submissions hold live settlement exposure / count as prior active shots
-            const verdictLower = (mk.verdict ?? "").toLowerCase();
+            const verdictNorm = (mk.verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
             const isRejected =
               mk.status === "not_accepted" ||
-              (verdictLower.length > 0 && verdictLower !== "accepted");
+              (verdictNorm.length > 0 && verdictNorm !== "accepted");
             if (isRejected) continue;
             const key = mk.marketAddress.toLowerCase();
             const cur = priorByMarket.get(key) ?? { count: 0, dirs: [] };
             cur.count += 1;
-            if (/\bYES\b/i.test(s.note ?? "")) cur.dirs.push("YES");
-            else if (/\bNO\b/i.test(s.note ?? "")) cur.dirs.push("NO");
+            const knownDir = localDirBySubId.get(s.id);
+            if (knownDir) cur.dirs.push(knownDir);
             priorByMarket.set(key, cur);
           }
         }
-      } catch {
-        // non-fatal
+      } catch (err) {
+        if (cfg.mode === "live" && !dryRun) {
+          throw new Error(
+            `Fail-closed: unable to fetch active submissions before live autopilot cycle (${err instanceof Error ? err.message : String(err)}).`,
+          );
+        }
       }
 
       const promotedSet = new Set(monitorSummary.promotedAdapters);
@@ -873,9 +922,43 @@ export class CatalystClockAutopilot {
                   cand.gatekeeper.warnings[0] ??
                   ev.reasons[0] ??
                   "REVIEW only");
+            const adapterId = cand.adapterId ?? "primary-adapter";
+            if (
+              DUAL_AI_BURST_FAST_TRACK_ADAPTERS.has(adapterId) ||
+              VERIFIED_AUTO_SUBMIT_ADAPTERS.has(adapterId)
+            ) {
+              const reasonCode = !ledgerCheck.allowed
+                ? "DEAD_LETTER_LEDGER"
+                : cand.staleSource && cand.staleSource.decision !== "PASS"
+                  ? "STALE_SOURCE_BLOCK"
+                  : cand.auditorDecision === "BLOCK"
+                    ? "DELTA_AUDITOR_BLOCK"
+                    : cand.crowding && cand.crowding.decision !== "PASS"
+                      ? "CROWDING_BLOCK"
+                      : cand.oddsVelocity && cand.oddsVelocity.decision !== "PASS"
+                        ? "VELOCITY_PRICED_IN"
+                        : cand.shadowJudge?.configured && cand.shadowJudge.decision !== "APPROVE"
+                          ? `SHADOW_JUDGE_${cand.shadowJudge.decision}`
+                          : ev.secondShotBlocked
+                            ? "SECOND_SHOT_BLOCKED"
+                            : ev.autoSubmitDisabledByPolicy
+                              ? "POLICY_BURST_ONLY"
+                              : ev.freshnessCappedToReview
+                                ? "FRESHNESS_REVIEW_CAP"
+                                : `GATEKEEPER_${cand.gatekeeper.verdict}`;
+              this.recordSkipReason({
+                nowMs,
+                cycleMode,
+                adapterId,
+                marketAddress: market.address,
+                reasonCode,
+                reason: blockReason,
+                priorityScore: ev.priorityScore,
+              });
+            }
             if (!topBlockedSummary || ev.priorityScore > topBlockedSummary.priorityScore) {
               topBlockedSummary = {
-                adapterId: cand.adapterId ?? "primary-adapter",
+                adapterId,
                 priorityScore: ev.priorityScore,
                 reason: blockReason,
               };
@@ -1058,6 +1141,42 @@ export class CatalystClockAutopilot {
       });
     } finally {
       this.inProgress = false;
+    }
+  }
+
+  private recordSkipReason(params: {
+    nowMs: number;
+    cycleMode: AutopilotCycleSummary["mode"];
+    adapterId: string;
+    marketAddress: string;
+    reasonCode: string;
+    reason: string;
+    priorityScore: number;
+  }): void {
+    const key = `${params.cycleMode}:${params.adapterId}:${params.marketAddress.toLowerCase()}:${params.reasonCode}`;
+    const lastMs = this.lastSkipLogMs.get(key) ?? 0;
+    const throttleMs = params.cycleMode === "burst" ? 5 * 60_000 : 30 * 60_000;
+    if (params.nowMs - lastMs < throttleMs) return;
+    this.lastSkipLogMs.set(key, params.nowMs);
+    try {
+      const dir = path.dirname(this.deltaLogPath);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      appendFileSync(
+        this.deltaLogPath,
+        `${JSON.stringify({
+          at: new Date(params.nowMs).toISOString(),
+          kind: "skip_diagnostic",
+          cycleMode: params.cycleMode,
+          adapterId: params.adapterId,
+          marketAddress: params.marketAddress,
+          reasonCode: params.reasonCode,
+          priorityScore: params.priorityScore,
+          reason: params.reason,
+        })}\n`,
+        "utf8",
+      );
+    } catch {
+      // resilient
     }
   }
 

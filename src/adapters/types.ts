@@ -49,6 +49,7 @@ export interface AdapterStateEntry {
   payloadHash?: string;
   lastNumericValue?: number;
   lastAsOfDate?: string;
+  firstObservedAt?: string;
   updatedAt: string;
 }
 
@@ -114,9 +115,15 @@ export class AdapterStateStore {
     try {
       const dir = path.dirname(this.statePath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      const serialized = JSON.stringify(this.map, null, 2);
       const tmpPath = `${this.statePath}.tmp.${process.pid}`;
-      writeFileSync(tmpPath, JSON.stringify(this.map, null, 2), "utf8");
-      renameSync(tmpPath, this.statePath);
+      writeFileSync(tmpPath, serialized, "utf8");
+      try {
+        renameSync(tmpPath, this.statePath);
+      } catch {
+        // Windows EPERM/EBUSY fallback if file is momentarily locked
+        writeFileSync(this.statePath, serialized, "utf8");
+      }
     } catch {
       // resilient to read-only fs
     }
@@ -144,6 +151,10 @@ export function stripEmails(text: string): string {
 export function evidenceCardToDiscoveredSource(card: EvidenceCard): DiscoveredSource {
   const dirLower: EvidenceDirection =
     card.direction === "YES" ? "yes" : card.direction === "NO" ? "no" : "neutral";
+  const effectivePublishedAt =
+    typeof card.stats?.publishedIso === "string" && Number.isFinite(Date.parse(card.stats.publishedIso))
+      ? card.stats.publishedIso
+      : card.asOfDate.slice(0, 10);
   return {
     id: card.sourceId,
     language: card.language,
@@ -151,7 +162,7 @@ export function evidenceCardToDiscoveredSource(card: EvidenceCard): DiscoveredSo
     publisher: card.publisher,
     domain: card.domain,
     url: card.sourceUrl,
-    publishedAt: card.asOfDate.slice(0, 10),
+    publishedAt: effectivePublishedAt,
     retrievedAt: card.retrievedAt,
     authorityTier: "official_registry",
     excerpt: card.rawExcerpt ?? card.factText,

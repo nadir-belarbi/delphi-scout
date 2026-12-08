@@ -236,6 +236,7 @@ export interface SubmitEvidenceInput {
   direction?: EvidenceDirection;
   language?: SupportedLanguage;
   candidateId?: string;
+  isFreshOfficialUpdate?: boolean;
 }
 
 export interface FeedbackInput {

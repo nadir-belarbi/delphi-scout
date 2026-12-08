@@ -45,7 +45,7 @@ async function main(): Promise<void> {
       listMarkets: async () => (await client.listMarkets()).markets,
       listSubmissions: async () => {
         try {
-          return (await client.listSubmissions({ limit: 100 })).data.items;
+          return await client.listAllSubmissions();
         } catch (err) {
           void err;
           return [];

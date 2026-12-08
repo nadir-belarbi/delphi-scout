@@ -95,13 +95,13 @@ export class ConfigStore {
       feedbackBaseUrl: (env.DELPHI_FEEDBACK_URL || "https://feedback.delphi.fyi").replace(/\/+$/, ""),
       acceptTermsVersion: (env.DELPHI_ACCEPT_TERMS_VERSION || env.ACCEPT_TERMS || "").trim(),
       gatekeeperApproveThreshold: clampNumber(
-        Number(env.GATEKEEPER_APPROVE_THRESHOLD ?? 72),
+        parseOptionalEnvNumber(env.GATEKEEPER_APPROVE_THRESHOLD, 72),
         40,
         95,
         72,
       ),
       gatekeeperReviewThreshold: clampNumber(
-        Number(env.GATEKEEPER_REVIEW_THRESHOLD ?? 55),
+        parseOptionalEnvNumber(env.GATEKEEPER_REVIEW_THRESHOLD, 55),
         20,
         90,
         55,
@@ -109,7 +109,7 @@ export class ConfigStore {
       enableLiveWebFetch: (env.ENABLE_LIVE_WEB_FETCH ?? "true").toLowerCase() !== "false",
       tavilyApiKey: (env.TAVILY_API_KEY || "").trim(),
       braveSearchApiKey: (env.BRAVE_SEARCH_API_KEY || "").trim(),
-      port: clampNumber(Number(env.PORT ?? 4310), 1024, 65535, 4310),
+      port: clampNumber(parseOptionalEnvNumber(env.PORT, 4310), 1024, 65535, 4310),
       host: (env.HOST || "127.0.0.1").trim(),
       evidenceLogPath: resolveProjectPath(env.DELPHI_EVIDENCE_LOG || "logs/evidence-log.jsonl"),
       frictionLogPath: resolveProjectPath(env.DELPHI_FRICTION_LOG || "logs/api-friction.jsonl"),
@@ -158,7 +158,14 @@ export class ConfigStore {
     enableLiveWebFetch: boolean;
   }>): ScoutRuntimeConfig {
     if (patch.apiKey !== undefined) {
-      this.state.apiKey = patch.apiKey.trim();
+      const nextKey = patch.apiKey.trim();
+      const effectiveMode = patch.mode ?? this.state.mode;
+      if (effectiveMode === "live" && !nextKey) {
+        throw new Error(
+          "Cannot clear DELPHI_API_ACCESS_KEY while in live mode. Switch to demo mode first.",
+        );
+      }
+      this.state.apiKey = nextKey;
     }
     if (patch.walletAddress !== undefined) {
       const w = patch.walletAddress.trim();
@@ -168,6 +175,9 @@ export class ConfigStore {
       this.state.walletAddress = w;
     }
     if (patch.mode !== undefined) {
+      if (patch.mode !== "demo" && patch.mode !== "live") {
+        throw new Error(`Invalid mode "${String(patch.mode)}". Expected "demo" or "live".`);
+      }
       if (patch.mode === "live" && !this.state.apiKey) {
         throw new Error(
           "Cannot switch to live mode without a Mainnet DELPHI_API_ACCESS_KEY. Add your key first or stay in Safe Dry-Run / Demo Mode.",
@@ -205,6 +215,13 @@ export class ConfigStore {
     }
     return this.getPublic();
   }
+}
+
+function parseOptionalEnvNumber(raw: string | undefined, fallback: number): number {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 function clampNumber(value: number, min: number, max: number, fallback: number): number {

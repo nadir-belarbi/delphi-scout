@@ -94,12 +94,15 @@ export function auditEvidenceCard(params: {
   }
 
   // 7. Reject if exact factText already appears in resolutionCriteria or prior submissions
-  const factNorm = card.factText.trim().toLowerCase().slice(0, 80);
-  if (factNorm.length >= 25) {
-    if (market.resolutionCriteria.toLowerCase().includes(factNorm)) {
+  const fullFactNorm = card.factText.trim().toLowerCase();
+  const criteriaPrefix = fullFactNorm.slice(0, 80);
+  if (criteriaPrefix.length >= 25) {
+    if (market.resolutionCriteria.toLowerCase().includes(criteriaPrefix)) {
       reasons.push("Fact already appears verbatim in market resolutionCriteria.");
     }
-    const dupSub = existingSubmissions.find((s) => (s.note ?? "").toLowerCase().includes(factNorm));
+    const dupSub = existingSubmissions.find((s) =>
+      (s.note ?? "").toLowerCase().includes(fullFactNorm),
+    );
     if (dupSub) {
       reasons.push(`Fact already appears in existing submission ${dupSub.id}.`);
     }

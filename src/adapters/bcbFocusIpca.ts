@@ -81,13 +81,16 @@ export const bcbFocusIpcaAdapter: PrimaryAdapter = {
     const recent5d = rows.filter((r) => r.baseCalculo === 1);
     const latestFull = fullPanel[0];
     const latest5d = recent5d[0];
-    if (!latestFull) return [];
+    if (!latestFull || !Number.isFinite(latestFull.Media) || !Number.isFinite(latestFull.Mediana)) {
+      return [];
+    }
 
     // Always anchor on the FULL Focus panel (baseCalculo=0) and record 5d momentum separately
     const prevFull = fullPanel[1];
-    const revisionBps = prevFull
-      ? Number(((latestFull.Mediana - prevFull.Mediana) * 100).toFixed(1))
-      : 0;
+    const revisionBps =
+      prevFull && Number.isFinite(prevFull.Mediana)
+        ? Number(((latestFull.Mediana - prevFull.Mediana) * 100).toFixed(1))
+        : 0;
     const smallSample = latestFull.numeroRespondentes < 50;
 
     // Effective sigma = sqrt(sigmaSurvey^2 + 0.12^2) with Student-t(df=5) fat-tailed distribution
@@ -100,7 +103,11 @@ export const bcbFocusIpcaAdapter: PrimaryAdapter = {
       return Number(((1 - studentT5Cdf(tStat)) * 100).toFixed(1));
     };
 
-    const derivedYesPct = probGe(thresholdPct);
+    const wantsBelow = /\b(?:below|under|less\s+than|lower\s+than)\b|<=?|≤/i.test(market.question);
+    const probGeThreshold = probGe(thresholdPct);
+    const derivedYesPct = wantsBelow
+      ? Number((100 - probGeThreshold).toFixed(1))
+      : probGeThreshold;
     const marketYesPct = Math.round(market.odds.yes * 100);
     const edgePp = Number((derivedYesPct - marketYesPct).toFixed(1));
     const direction: EvidenceCard["direction"] = edgePp >= 0 ? "YES" : "NO";
@@ -112,6 +119,14 @@ export const bcbFocusIpcaAdapter: PrimaryAdapter = {
 
     const nowIso = new Date(ctx.nowMs).toISOString();
     const asOfDate = latestFull.Data.slice(0, 10);
+    const surveyDateMs = Date.parse(`${asOfDate}T00:00:00Z`);
+    const surveyDow = Number.isFinite(surveyDateMs) ? new Date(surveyDateMs).getUTCDay() : -1;
+    // BCB Focus closes Friday (UTC day 5) and publishes Monday 08:25 BRT (11:25 UTC) = +3 days
+    const releaseOffsetDays = surveyDow === 5 ? 3 : 0;
+    const rawPubMs = Number.isFinite(surveyDateMs)
+      ? surveyDateMs + releaseOffsetDays * 24 * 3_600_000 + (11 * 60 + 25) * 60_000
+      : ctx.nowMs;
+    const publishedIso = new Date(Math.min(ctx.nowMs, rawPubMs)).toISOString();
 
     const csvRows: string[][] = [
       ["date", "window", "respondents", "mean_pct", "median_pct", "survey_sd", "sigma_eff_t5", "min_pct", "max_pct"],
@@ -152,7 +167,7 @@ export const bcbFocusIpcaAdapter: PrimaryAdapter = {
       `(>=${thresholdPct.toFixed(2)}% => latent >=${latentThresholdPct}%) yields survey-nowcast P=${derivedYesPct}% vs market ${marketYesPct}% YES ` +
       `(${edgePp >= 0 ? "+" : ""}${edgePp} pp). Exceedance ladder: ${ladderText}.`;
 
-    const whyNew = `Full-panel BCB Focus survey-based nowcast (${asOfDate}, n=${latestFull.numeroRespondentes}, Student-t5 sigma_eff=${sigmaEff} pp, IBGE 0.345% rounding threshold) implies ${derivedYesPct}% YES vs ${marketYesPct}% market.`;
+    const whyNew = `Full-panel BCB Focus survey-based nowcast (${asOfDate}, n=${latestFull.numeroRespondentes}, Student-t5 sigma_eff=${sigmaEff} pp, IBGE ${latentThresholdPct}% rounding threshold) implies ${derivedYesPct}% YES vs ${marketYesPct}% market.`;
 
     const resolutionRelevance = `Provides a fat-tailed survey-based nowcast anchored to the full BCB Focus institutional distribution for Nov 2026 IPCA (accounting for IBGE 2-decimal rounding >=${latentThresholdPct}%) ahead of Dec 11 release.`;
 
@@ -189,6 +204,7 @@ export const bcbFocusIpcaAdapter: PrimaryAdapter = {
         estimatedShiftPp: Number(Math.min(18, Math.max(5.5, Math.abs(edgePp) * 0.5)).toFixed(1)),
         rawExcerpt: `BCB Focus survey-based nowcast IPCA 11/2026 (${asOfDate}, n=${latestFull.numeroRespondentes}): median=${latestFull.Mediana}%, sigma_eff=${sigmaEff}, Student-t5 P(>=${thresholdPct}%)=${derivedYesPct}%.`,
         stats: {
+          publishedIso,
           fullMedianPct: latestFull.Mediana,
           recent5dMedianPct: latest5d?.Mediana ?? latestFull.Mediana,
           respondents: latestFull.numeroRespondentes,

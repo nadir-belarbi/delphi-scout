@@ -25,7 +25,7 @@ interface IetfDocJson {
 
 export function extractIetfDraftSlug(text: string): string | null {
   const m = text.match(/\bdraft-[a-z0-9-]+/i);
-  return m ? m[0]!.toLowerCase() : null;
+  return m ? m[0]!.toLowerCase().replace(/-\d{2}$/, "") : null;
 }
 
 export const ietfDatatrackerAdapter: PrimaryAdapter = {
@@ -90,16 +90,24 @@ export const ietfDatatrackerAdapter: PrimaryAdapter = {
     const adName = stripEmails(doc.ad ?? "Unknown AD");
     const shepherdName = stripEmails(doc.shepherd ?? "Unknown Shepherd");
     const iesgState = doc.iesg_state ?? doc.state ?? "Unknown";
-    const lastUploadIso = doc.time ? doc.time.replace(" ", "T") + "Z" : new Date(ctx.nowMs).toISOString();
+    const rawTime = doc.time ? doc.time.trim().replace(" ", "T") : "";
+    const lastUploadIso = rawTime
+      ? /(?:Z|[+-]\d{2}:?\d{2})$/i.test(rawTime)
+        ? rawTime
+        : `${rawTime}Z`
+      : new Date(ctx.nowMs).toISOString();
     const asOfDate = lastUploadIso.slice(0, 10);
     const nowIso = new Date(ctx.nowMs).toISOString();
 
     // Active IESG Evaluation with rapid revision churn (>=2 revisions in 14d, especially rev >= 15)
     // signals unresolved IESG review comments & elevated DISCUSS likelihood.
+    const hasDiscuss = /discuss/i.test(iesgState);
     const inIesgEval = /iesg evaluation/i.test(iesgState);
-    const alreadyApproved = /approved|rfc ed queue|published/i.test(iesgState);
+    const alreadyApproved = !hasDiscuss && /approved|rfc ed queue|published/i.test(iesgState);
     let direction: EvidenceCard["direction"] = "NEUTRAL";
-    if (alreadyApproved) {
+    if (hasDiscuss) {
+      direction = "YES";
+    } else if (alreadyApproved) {
       direction = "NO";
     } else if (inIesgEval && recentRevs14d.length >= 2) {
       direction = "YES";

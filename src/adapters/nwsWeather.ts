@@ -72,11 +72,39 @@ export function extractTempThresholdF(question: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+const MONTH_NAME_TO_MM: Record<string, string> = {
+  jan: "01",
+  january: "01",
+  feb: "02",
+  february: "02",
+  mar: "03",
+  march: "03",
+  apr: "04",
+  april: "04",
+  may: "05",
+  jun: "06",
+  june: "06",
+  jul: "07",
+  july: "07",
+  aug: "08",
+  august: "08",
+  sep: "09",
+  sept: "09",
+  september: "09",
+  oct: "10",
+  october: "10",
+  nov: "11",
+  november: "11",
+  dec: "12",
+  december: "12",
+};
+
 export function extractMonthDayDate(question: string): string | null {
-  const m = question.match(/\b(Nov|Dec|Jan|Feb)\s+(\d{1,2}),?\s*(202\d)\b/i);
+  const m = question.match(
+    /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2}),?\s*(202\d)\b/i,
+  );
   if (!m) return null;
-  const months: Record<string, string> = { nov: "11", dec: "12", jan: "01", feb: "02" };
-  const mm = months[m[1]!.toLowerCase()];
+  const mm = MONTH_NAME_TO_MM[m[1]!.toLowerCase()];
   if (!mm) return null;
   return `${m[3]}-${mm}-${String(Number(m[2])).padStart(2, "0")}`;
 }
@@ -311,8 +339,13 @@ export const nwsWeatherAdapter: PrimaryAdapter = {
         const prevDateMs = Date.parse(`${targetDate}T00:00:00Z`) - 24 * 3600_000;
         const prevDate = new Date(prevDateMs).toISOString().slice(0, 10);
         relevantPeriods = periods.filter((p) => {
+          if (p.isDaytime) return false;
           const startDay = p.startTime.slice(0, 10);
-          return (startDay === prevDate && !p.isDaytime) || startDay === targetDate;
+          const endDay = (p.endTime ?? "").slice(0, 10);
+          return (
+            (startDay === prevDate && (!endDay || endDay === targetDate)) ||
+            (startDay === targetDate && endDay === targetDate)
+          );
         });
       } catch {
         relevantPeriods = [];
@@ -356,6 +389,7 @@ export const nwsWeatherAdapter: PrimaryAdapter = {
     const nwsTemps = relevantPeriods.map((p) => p.temperature).filter((t) => Number.isFinite(t));
     const nwsMinF = nwsTemps.length > 0 ? Math.min(...nwsTemps) : null;
     const nwsMaxF = nwsTemps.length > 0 ? Math.max(...nwsTemps) : null;
+    if (nwsMinF === null && !ensemble) return [];
 
     const primaryMinF = nwsMinF ?? ensemble!.combinedP50F;
     const gapF = Number((primaryMinF - thresholdF).toFixed(1));
@@ -454,7 +488,7 @@ export const nwsWeatherAdapter: PrimaryAdapter = {
       ? `Calibrated Central Park NYC (KNYC, America/New_York LST, lead=${leadDays}d) ensemble for ${targetDate}: ` +
         `${ensemble.totalValidMembers} valid members (dropped ${ensemble.droppedNullMembers} null; effective sample size nEff=${ensemble.effectiveSampleSize}, seasonal KNYC bias ${ensemble.seasonalBiasF}°F) ` +
         `yields P50=${ensemble.combinedP50F}°F (P10=${ensemble.combinedP10F}°F, P90=${ensemble.combinedP90F}°F), ` +
-        `raw P(>=${thresholdF}°F)=${ensemble.rawProbGeThresholdPct}%, calibrated P=${ensemble.calibratedProbGeThresholdPct}% vs market ${marketYesPct}% YES ` +
+        `raw P(>=${thresholdF}°F)=${ensemble.rawProbGeThresholdPct}%, calibrated P=${derivedYesPct}% vs market ${marketYesPct}% YES ` +
         `(${modelEdgePp >= 0 ? "+" : ""}${modelEdgePp} pp edge). ` +
         (nwsMinF !== null ? `Official NWS OKX/34,38 confirms min ${nwsMinF}°F (${periodSummary}). ` : "") +
         `Exceedance ladder: ${ladderText}.`
@@ -489,14 +523,14 @@ export const nwsWeatherAdapter: PrimaryAdapter = {
         sourceId: `adapter-${this.id}-${sha1Short(`${market.address}-${asOfDate}-${derivedYesPct}-${primaryMinF}`)}`,
         adapterId: this.id,
         archetype: "weather",
-        sourceUrl: nwsMinF !== null ? NWS_NYC_FORECAST_URL : OPEN_METEO_ENSEMBLE_URL,
+        sourceUrl: NWS_NYC_FORECAST_URL,
         publisher:
           nwsMinF !== null && ensemble
             ? "NWS OKX + Calibrated ECMWF/GFS Ensemble"
             : ensemble
-              ? "Open-Meteo Calibrated ECMWF/GFS Ensemble (KNYC)"
+              ? "NWS OKX + Open-Meteo Calibrated ECMWF/GFS Ensemble (KNYC)"
               : "National Weather Service (NWS OKX / api.weather.gov)",
-        domain: nwsMinF !== null ? "api.weather.gov" : "ensemble-api.open-meteo.com",
+        domain: "api.weather.gov",
         language: "en",
         retrievedAt: nowIso,
         factText,

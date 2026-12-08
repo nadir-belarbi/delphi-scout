@@ -35,6 +35,10 @@ export interface AdapterScorecardRow {
   calibratedStatus: "PROMOTED" | "PROVISIONAL" | "COOLDOWN" | "DEMOTED";
 }
 
+function normalizeVerdictKey(verdict: string | null | undefined): string {
+  return (verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+}
+
 function median(nums: number[]): number | null {
   if (nums.length === 0) return null;
   const s = [...nums].sort((a, b) => a - b);
@@ -81,10 +85,12 @@ export class AdapterScorecard {
   }
 
   record(event: Omit<AdapterVerdictEvent, "at"> & { at?: string }): void {
-    if (this.seenIds.has(event.submissionId)) return;
-    this.seenIds.add(event.submissionId);
+    const dedupKey = `${event.submissionId}::${event.marketAddress.toLowerCase()}`;
+    if (this.seenIds.has(dedupKey) || this.seenIds.has(event.submissionId)) return;
+    this.seenIds.add(dedupKey);
     this.events.push({
       ...event,
+      verdict: normalizeVerdictKey(event.verdict),
       at: event.at ?? new Date().toISOString(),
     });
     this.persist();
@@ -102,24 +108,34 @@ export class AdapterScorecard {
     for (const [adapterId, list] of byAdapter.entries()) {
       const sorted = [...list].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
       const total = sorted.length;
-      const accepted = sorted.filter((e) => e.verdict === "accepted").length;
-      const duplicate = sorted.filter((e) => e.verdict === "duplicate").length;
-      const irrelevant = sorted.filter((e) => e.verdict === "irrelevant").length;
-      const noInformation = sorted.filter((e) => e.verdict === "no_information").length;
-      const unverifiable = sorted.filter((e) => e.verdict === "unverifiable").length;
-      const manipulation = sorted.filter((e) => e.verdict === "manipulation").length;
+      const accepted = sorted.filter((e) => normalizeVerdictKey(e.verdict) === "accepted").length;
+      const duplicate = sorted.filter((e) => normalizeVerdictKey(e.verdict) === "duplicate").length;
+      const irrelevant = sorted.filter((e) => normalizeVerdictKey(e.verdict) === "irrelevant").length;
+      const noInformation = sorted.filter(
+        (e) => normalizeVerdictKey(e.verdict) === "no_information",
+      ).length;
+      const unverifiable = sorted.filter(
+        (e) => normalizeVerdictKey(e.verdict) === "unverifiable",
+      ).length;
+      const manipulation = sorted.filter(
+        (e) => normalizeVerdictKey(e.verdict) === "manipulation",
+      ).length;
 
       const v22CutoffMs = Date.parse(V22_CUTOFF_ISO);
       const postCutoff = sorted.filter((e) => Date.parse(e.at) >= v22CutoffMs);
-      const postManipulation = postCutoff.filter((e) => e.verdict === "manipulation").length;
+      const postManipulation = postCutoff.filter(
+        (e) => normalizeVerdictKey(e.verdict) === "manipulation",
+      ).length;
       const postTotal = postCutoff.length;
-      const postAccepted = postCutoff.filter((e) => e.verdict === "accepted").length;
+      const postAccepted = postCutoff.filter(
+        (e) => normalizeVerdictKey(e.verdict) === "accepted",
+      ).length;
       const postAccRate = postTotal > 0 ? Number((postAccepted / postTotal).toFixed(2)) : 0;
 
       let consecutiveNonAccepts = 0;
       let lastNonAcceptMs = 0;
       for (let i = postCutoff.length - 1; i >= 0; i -= 1) {
-        if (postCutoff[i]!.verdict === "accepted") break;
+        if (normalizeVerdictKey(postCutoff[i]!.verdict) === "accepted") break;
         consecutiveNonAccepts += 1;
         if (lastNonAcceptMs === 0) lastNonAcceptMs = Date.parse(postCutoff[i]!.at) || nowMs;
       }

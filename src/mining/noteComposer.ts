@@ -53,12 +53,12 @@ export function sanitizeEvidenceNoteText(raw: string): string {
       /\b(?:forceReview\w*|freshLeadingIndicator|autoSubmit\w*|gatekeeperVerdict|shadowJudge\w*|priorityScore|expectedNats|derived(?:Yes|No)Pct|market(?:Yes|No)Pct|directionRobust\w*)\s*=\s*[^\s,;)]+(?:,\s*)?/gi,
       " ",
     )
-    .replace(/\byields\s+P\s*\([^)]*\)\s*=\s*\d+(?:\.\d+)?\s*%?(?:\s*vs\.?\s*market\s*\d+(?:\.\d+)?\s*%?(?:\s*\([^)]*\))?)?/gi, " ")
+    .replace(/\byields\s+P\s*\((?:[^()]|\([^()]*\))*\)\s*=\s*\d+(?:\.\d+)?\s*%?(?:\s*vs\.?\s*market\s*\d+(?:\.\d+)?\s*%?(?:\s*\((?:[^()]|\([^()]*\))*\))?)?/gi, " ")
     .replace(/\bP\s*\(\s*(?:YES|NO)\s*\)\s*=\s*\d+(?:\.\d+)?\s*%?/gi, " ")
     .replace(/\bResult:\s*(?:YES|NO)\b(?:\s*\([^)]*\))?(?:\s*[—-]\s*)?/gi, " ")
     .replace(/\b(?:YES|NO)\s*\(\s*confidence\s+\d+(?:\.\d+)?\s*%[^)]*\)\s*(?:[—-]\s*)?/gi, " ")
     .replace(/\bconfidence\s*:?\s*\d+(?:\.\d+)?\s*%/gi, " ")
-    .replace(/\best(?:imated)?\s+shift\s*:?\s*[+-]?\d+(?:\.\d+)?\s*(?:pp|percentage\s+points)?/gi, " ")
+    .replace(/\best(?:imated)?\s+shift(?:\s*:?\s*[+-]?\d+(?:\.\d+)?\s*(?:pp|percentage\s+points)?)?/gi, " ")
     .replace(/\bvs\.?\s+market\s+\d+(?:\.\d+)?\s*%?(?:\s*\([^)]*\))?/gi, " ")
     .replace(/\bbearing toward the (?:YES threshold|NO outcome)\b/gi, "relevant to")
     .replace(/\s{2,}/g, " ")

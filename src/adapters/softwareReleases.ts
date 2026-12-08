@@ -53,10 +53,13 @@ export const softwareReleasesAdapter: PrimaryAdapter = {
     const text = `${market.question} ${(market.dataSources ?? []).join(" ")}`;
     const targetVer = parseSemver(market.question);
     const nowIso = new Date(ctx.nowMs).toISOString();
-    const deadlineMs =
-      market.closeAt && Number.isFinite(Date.parse(market.closeAt))
-        ? Date.parse(market.closeAt)
-        : Date.parse(market.evidenceCutoffAt) + 24 * 3600_000;
+    const rawCloseMs = market.closeAt ? Date.parse(market.closeAt) : Number.NaN;
+    const rawCutoffMs = Date.parse(market.evidenceCutoffAt);
+    const deadlineMs = Number.isFinite(rawCloseMs)
+      ? rawCloseMs
+      : Number.isFinite(rawCutoffMs)
+        ? rawCutoffMs + 24 * 3600_000
+        : ctx.nowMs + 7 * 24 * 3600_000;
     const daysToDeadline = Math.max(0.1, (deadlineMs - ctx.nowMs) / (24 * 3600_000));
 
     // 1. Node.js official dist/index.json
@@ -139,10 +142,18 @@ export const softwareReleasesAdapter: PrimaryAdapter = {
     if (/go\.dev\/doc\/devel\/release/i.test(text) && targetVer) {
       const goUrl = "https://go.dev/dl/?mode=json&include=all";
       const msUrl = "https://api.github.com/repos/golang/go/milestones?state=open&per_page=20";
-      const headers = { "User-Agent": "TriLingualEvidenceScout/1.0", Accept: "application/json" };
+      const headers: Record<string, string> = {
+        "User-Agent": "TriLingualEvidenceScout/1.0",
+        Accept: "application/json",
+      };
+      const ghToken = process.env.GITHUB_TOKEN?.trim();
+      const msHeaders: Record<string, string> = {
+        ...headers,
+        ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
+      };
       const [goRes, msRes] = await Promise.all([
         ctx.fetchFn(goUrl, { headers, signal: AbortSignal.timeout(10_000) }).catch(() => null),
-        ctx.fetchFn(msUrl, { headers, signal: AbortSignal.timeout(10_000) }).catch(() => null),
+        ctx.fetchFn(msUrl, { headers: msHeaders, signal: AbortSignal.timeout(10_000) }).catch(() => null),
       ]);
       if (!goRes || !goRes.ok) {
         ctx.logFriction({ adapterId: this.id, marketAddress: market.address, endpoint: goUrl, status: goRes?.status ?? 0, reason: "go.dev/dl JSON failed" });
@@ -157,10 +168,19 @@ export const softwareReleasesAdapter: PrimaryAdapter = {
         ? ((await msRes.json()) as Array<{ title: string; open_issues: number; closed_issues: number; due_on: string | null; updated_at: string; html_url: string }>)
         : [];
       const targetMs = milestones.find((m) => m.title.toLowerCase() === `go${targetVer.join(".")}`);
-      const openIssues = targetMs?.open_issues ?? -1;
+      if (!alreadyShipped && !targetMs) {
+        return [];
+      }
+      const openIssues = targetMs?.open_issues ?? 0;
       const closedIssues = targetMs?.closed_issues ?? 0;
       const asOfDate = (targetMs?.updated_at ?? nowIso).slice(0, 10);
-      const direction: EvidenceCard["direction"] = alreadyShipped ? "YES" : openIssues >= 0 && openIssues <= 3 ? "YES" : openIssues > 12 ? "NO" : "YES";
+      const direction: EvidenceCard["direction"] = alreadyShipped
+        ? "YES"
+        : openIssues >= 0 && openIssues <= 3
+          ? "YES"
+          : openIssues > 12
+            ? "NO"
+            : "NEUTRAL";
 
       const csvRows: string[][] = [
         ["metric", "value", "source"],
@@ -219,10 +239,13 @@ export const softwareReleasesAdapter: PrimaryAdapter = {
     if (!gh) return [];
 
     const relUrl = `https://api.github.com/repos/${gh.owner}/${gh.repo}/releases?per_page=10`;
-    const headers: Record<string, string> = {
+    const ghToken = process.env.GITHUB_TOKEN?.trim();
+    const baseGhHeaders: Record<string, string> = {
       "User-Agent": "TriLingualEvidenceScout/1.0",
       Accept: "application/vnd.github+json",
+      ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
     };
+    const headers: Record<string, string> = { ...baseGhHeaders };
     const prevState = ctx.stateStore.get(this.id, market.address);
     if (!ctx.skipConditionalEtag && prevState?.etag) headers["If-None-Match"] = prevState.etag;
 
@@ -265,7 +288,7 @@ export const softwareReleasesAdapter: PrimaryAdapter = {
     let commitsAhead: number | null = null;
     const compareUrl = `https://api.github.com/repos/${gh.owner}/${gh.repo}/compare/${encodeURIComponent(latest.tag_name)}...main`;
     const cmpRes = await ctx
-      .fetchFn(compareUrl, { headers, signal: AbortSignal.timeout(8_000) })
+      .fetchFn(compareUrl, { headers: baseGhHeaders, signal: AbortSignal.timeout(8_000) })
       .catch(() => null);
     if (cmpRes && cmpRes.ok) {
       try {

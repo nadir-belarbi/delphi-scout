@@ -46,11 +46,12 @@ export function computePegelonlineProjection(params: {
   empiricalExceedanceRatePct: number;
   dailyDeltas: number[];
   gapCm: number;
-} {
+} | null {
   const sortedMeas = [...params.measurements]
     .filter((p) => Number.isFinite(p.value) && Number.isFinite(Date.parse(p.timestamp)))
     .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
 
+  if (sortedMeas.length === 0) return null;
   const latestMeas = sortedMeas[sortedMeas.length - 1]!;
   const currentCm = latestMeas.value;
   const currentTimestamp = latestMeas.timestamp;
@@ -199,12 +200,13 @@ export const pegelonlineAdapter: PrimaryAdapter = {
       thresholdCm,
       targetIsoDate: targetDate,
     });
+    if (!proj) return [];
 
     const prevState = ctx.stateStore.get(this.id, market.address);
     const priorVal = prevState?.lastNumericValue;
     const deltaVal = priorVal !== undefined ? Number((proj.lastForecastCm - priorVal).toFixed(1)) : undefined;
 
-    const wantsAbove = /above|exceed|higher|>=|≥|over/i.test(market.question);
+    const wantsAbove = /above|exceed|higher|at least|>=|≥|>|over/i.test(market.question);
     const isAboveProj = proj.projectedAtTargetCm > thresholdCm;
     const strongMargin = Math.abs(proj.gapCm) >= 4;
 

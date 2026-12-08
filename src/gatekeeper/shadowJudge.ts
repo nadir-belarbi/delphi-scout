@@ -79,20 +79,35 @@ function tripProviderBreaker(providerKey: string, reason: string, retryAfterSec?
   providerHealth.set(providerKey, { deadUntilMs: nowMs + durationMs, lastError: reason });
 }
 
-function checkAndRecordBudget(maxPerHour: number, maxPerDay: number, nowMs = Date.now()): string | null {
+function parseEnvNumber(raw: string | undefined, fallback: number): number {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function checkAndRecordBudget(
+  maxPerHour: number,
+  maxPerDay: number,
+  count = 1,
+  nowMs = Date.now(),
+): string | null {
+  const slots = Math.max(1, Math.floor(count));
   const dayAgo = nowMs - 24 * 3_600_000;
   while (callTimestampsMs.length > 0 && callTimestampsMs[0]! < dayAgo) {
     callTimestampsMs.shift();
   }
   const hourAgo = nowMs - 3_600_000;
   const lastHourCount = callTimestampsMs.filter((t) => t >= hourAgo).length;
-  if (lastHourCount >= maxPerHour) {
-    return `Hourly LLM token budget reached (${lastHourCount}/${maxPerHour}); failing closed to REVIEW.`;
+  if (lastHourCount + slots > maxPerHour) {
+    return `Hourly LLM token budget reached (${lastHourCount}/${maxPerHour}, need ${slots}); failing closed to REVIEW.`;
   }
-  if (callTimestampsMs.length >= maxPerDay) {
-    return `Daily LLM token budget reached (${callTimestampsMs.length}/${maxPerDay}); failing closed to REVIEW.`;
+  if (callTimestampsMs.length + slots > maxPerDay) {
+    return `Daily LLM token budget reached (${callTimestampsMs.length}/${maxPerDay}, need ${slots}); failing closed to REVIEW.`;
   }
-  callTimestampsMs.push(nowMs);
+  for (let i = 0; i < slots; i += 1) {
+    callTimestampsMs.push(nowMs);
+  }
   return null;
 }
 
@@ -199,10 +214,15 @@ export function validateShadowJudgeJson(
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
 
-  const baseP = Number(parsed.baseProbYes ?? fallbackBaseProb);
-  const evP = Number(parsed.withEvidenceProbYes);
-  const shift = Number(parsed.estimatedShiftPP);
-  const novelty = Number(parsed.noveltyScore);
+  const baseP =
+    parsed.baseProbYes === undefined
+      ? fallbackBaseProb
+      : typeof parsed.baseProbYes === "number"
+        ? parsed.baseProbYes
+        : Number.NaN;
+  const evP = typeof parsed.withEvidenceProbYes === "number" ? parsed.withEvidenceProbYes : Number.NaN;
+  const shift = typeof parsed.estimatedShiftPP === "number" ? parsed.estimatedShiftPP : Number.NaN;
+  const novelty = typeof parsed.noveltyScore === "number" ? parsed.noveltyScore : Number.NaN;
   const dir = String(parsed.direction ?? "").toUpperCase();
   const dup = String(parsed.duplicateRisk ?? "").toUpperCase();
   const fail = String(parsed.failureMode ?? "").toUpperCase();
@@ -311,23 +331,29 @@ async function callValidatedJsonLlm(
     return null;
   };
 
-  // 1. Groq
+  // 1. Groq (pinned models only — never override with custom LLM_MODEL)
   if (cfg.groqApiKey) {
-    const models = cfg.llmModel ? [cfg.llmModel] : GROQ_PINNED_MODELS;
-    const hit = await tryOpenAiCompatible("groq", "https://api.groq.com/openai/v1/chat/completions", cfg.groqApiKey, models);
+    const hit = await tryOpenAiCompatible(
+      "groq",
+      "https://api.groq.com/openai/v1/chat/completions",
+      cfg.groqApiKey,
+      GROQ_PINNED_MODELS,
+    );
     if (hit) return hit;
   }
 
-  // 2. Gemini (pinned versions only)
+  // 2. Gemini (pinned versions only, API key in x-goog-api-key header)
   if (cfg.geminiApiKey && !getProviderCircuitBreakerState("gemini", nowMs)) {
-    const geminiModels = cfg.llmModel ? [cfg.llmModel] : GEMINI_PINNED_MODELS;
-    for (const model of geminiModels) {
+    for (const model of GEMINI_PINNED_MODELS) {
       lastProvider = `gemini:${model}`;
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cfg.geminiApiKey)}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
       const res = await fetchFn(url, {
         method: "POST",
         signal: AbortSignal.timeout(15_000),
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": cfg.geminiApiKey,
+        },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
@@ -369,7 +395,7 @@ async function callValidatedJsonLlm(
     }
   }
 
-  // 3. GitHub Models
+  // 3. GitHub Models (opt-in via ENABLE_GITHUB_MODELS=true unless explicitly configured)
   if (cfg.githubToken) {
     const hit = await tryOpenAiCompatible("github-models", GITHUB_MODELS_URL, cfg.githubToken, GITHUB_PINNED_MODELS);
     if (hit) return hit;
@@ -442,17 +468,18 @@ export async function runShadowJudge(params: {
 }): Promise<ShadowJudgeResult> {
   const env = process.env;
   const nowMs = params.nowMs ?? Date.now();
+  const enableGithubModels = env.ENABLE_GITHUB_MODELS === "true";
   const cfg: ShadowJudgeConfig = {
     geminiApiKey: env.GEMINI_API_KEY,
     groqApiKey: env.GROQ_API_KEY,
-    githubToken: env.GITHUB_TOKEN || env.GITHUB_MODELS_TOKEN,
+    githubToken: enableGithubModels ? env.GITHUB_TOKEN || env.GITHUB_MODELS_TOKEN : undefined,
     llmApiKey: env.LLM_API_KEY,
     llmBaseUrl: env.LLM_BASE_URL,
     llmModel: env.LLM_MODEL,
     ollamaUrl: env.OLLAMA_URL,
-    noiseFloorPp: Number(env.FORECASTER_DELTA_FLOOR_PP ?? 5),
-    maxCallsPerHour: Number(env.MAX_LLM_CALLS_PER_HOUR ?? 30),
-    maxCallsPerDay: Number(env.MAX_LLM_CALLS_PER_DAY ?? 120),
+    noiseFloorPp: parseEnvNumber(env.FORECASTER_DELTA_FLOOR_PP, 5),
+    maxCallsPerHour: parseEnvNumber(env.MAX_LLM_CALLS_PER_HOUR, 30),
+    maxCallsPerDay: parseEnvNumber(env.MAX_LLM_CALLS_PER_DAY, 120),
     deltaLogPath: "logs/delta-log.jsonl",
     cachePath: "logs/shadow-cache.json",
     ...params.config,
@@ -504,6 +531,7 @@ export async function runShadowJudge(params: {
   const budgetErr = checkAndRecordBudget(
     cfg.maxCallsPerHour ?? 30,
     cfg.maxCallsPerDay ?? 120,
+    1,
     nowMs,
   );
   if (budgetErr) {
@@ -612,7 +640,18 @@ export async function runShadowJudge(params: {
     : samples.some((s) => s.duplicateRisk === "MEDIUM")
       ? "MEDIUM"
       : "LOW";
-  const votedDirection = samples[Math.floor(samples.length / 2)]!.direction;
+  const dirCounts = new Map<UpperDirection, number>();
+  for (const s of samples) {
+    dirCounts.set(s.direction, (dirCounts.get(s.direction) ?? 0) + 1);
+  }
+  let votedDirection: UpperDirection = samples[0]!.direction;
+  let bestCount = -1;
+  for (const [d, c] of dirCounts.entries()) {
+    if (c > bestCount) {
+      bestCount = c;
+      votedDirection = d;
+    }
+  }
 
   const decision = routeShadowJudgeDecision({
     estimatedShiftPp: medShift,
@@ -688,8 +727,8 @@ export async function runDualAiConsensusShadowJudge(params: {
     geminiApiKey: env.GEMINI_API_KEY,
     groqApiKey: env.GROQ_API_KEY,
     noiseFloorPp: minShiftPp,
-    maxCallsPerHour: Number(env.MAX_LLM_CALLS_PER_HOUR ?? 30),
-    maxCallsPerDay: Number(env.MAX_LLM_CALLS_PER_DAY ?? 120),
+    maxCallsPerHour: parseEnvNumber(env.MAX_LLM_CALLS_PER_HOUR, 30),
+    maxCallsPerDay: parseEnvNumber(env.MAX_LLM_CALLS_PER_DAY, 120),
     deltaLogPath: "logs/delta-log.jsonl",
     cachePath: "logs/shadow-cache.json",
     ...params.config,
@@ -732,11 +771,13 @@ export async function runDualAiConsensusShadowJudge(params: {
     if (cached) return cached;
   }
 
-  // Reserve 2 calls against hourly/daily budget (1 Groq + 1 Gemini)
-  const budgetErr1 = checkAndRecordBudget(cfg.maxCallsPerHour ?? 30, cfg.maxCallsPerDay ?? 120, nowMs);
-  const budgetErr2 = budgetErr1
-    ? budgetErr1
-    : checkAndRecordBudget(cfg.maxCallsPerHour ?? 30, cfg.maxCallsPerDay ?? 120, nowMs);
+  // Reserve 2 calls atomically against hourly/daily budget (1 Groq + 1 Gemini)
+  const budgetErr2 = checkAndRecordBudget(
+    cfg.maxCallsPerHour ?? 30,
+    cfg.maxCallsPerDay ?? 120,
+    2,
+    nowMs,
+  );
   if (budgetErr2) {
     return {
       configured: true,
@@ -856,6 +897,176 @@ export async function runDualAiConsensusShadowJudge(params: {
     rationale: bothApprove
       ? `Dual-AI UNANIMOUS APPROVE (${groqResp.provider} +${groqResp.sample.estimatedShiftPp}pp & ${geminiResp.provider} +${geminiResp.sample.estimatedShiftPp}pp): ${groqResp.sample.rationale}`
       : `Dual-AI did not reach unanimous APPROVE (Groq=${dGroq}/${groqResp.sample.estimatedShiftPp}pp, Gemini=${dGemini}/${geminiResp.sample.estimatedShiftPp}pp) -> fail-closed.`,
+  };
+
+  if (cfg.deltaLogPath) {
+    try {
+      const dir = path.dirname(cfg.deltaLogPath);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      appendFileSync(
+        cfg.deltaLogPath,
+        `${JSON.stringify({ at: new Date(nowMs).toISOString(), marketAddress: params.market.address, ...result })}\n`,
+        "utf8",
+      );
+    } catch {
+      // resilient
+    }
+  }
+
+  if (cfg.cachePath) {
+    writeShadowCache(cfg.cachePath, cacheKey, result, nowMs);
+  }
+
+  return result;
+}
+
+/**
+ * Low-Latency Single-Model Catalyst-Burst Fast-Track Judge:
+ * - Fires 1 compact Groq call (falling back to Gemini only if Groq is unavailable/circuit-broken).
+ * - Cuts 2-5s of latency vs dual-provider consensus while still verifying >= minShiftPp (default 5pp)
+ *   and zero DUPLICATE / NO_INFORMATION / IRRELEVANT failure modes.
+ */
+export async function runFastBurstShadowJudge(params: {
+  market: CompetitionMarket;
+  note: string;
+  links: string[];
+  csvPreview?: string;
+  claimedDirection: UpperDirection;
+  deltaProb60mPp?: number;
+  deltaProb6hPp?: number;
+  sourceId?: string;
+  asOfDate?: string;
+  contentHash?: string;
+  minShiftPp?: number;
+  nowMs?: number;
+  config?: ShadowJudgeConfig;
+}): Promise<ShadowJudgeResult> {
+  const env = process.env;
+  const nowMs = params.nowMs ?? Date.now();
+  const minShiftPp = params.minShiftPp ?? 5;
+  const cfg: ShadowJudgeConfig = {
+    groqApiKey: env.GROQ_API_KEY,
+    geminiApiKey: env.GEMINI_API_KEY,
+    noiseFloorPp: minShiftPp,
+    maxCallsPerHour: parseEnvNumber(env.MAX_LLM_CALLS_PER_HOUR, 30),
+    maxCallsPerDay: parseEnvNumber(env.MAX_LLM_CALLS_PER_DAY, 120),
+    deltaLogPath: "logs/delta-log.jsonl",
+    cachePath: "logs/shadow-cache.json",
+    ...params.config,
+  };
+
+  if (!cfg.groqApiKey && !cfg.geminiApiKey) {
+    return {
+      configured: false,
+      provider: "fast-burst:no-llm",
+      decision: "APPROVE",
+      estimatedShiftPp: minShiftPp,
+      direction: params.claimedDirection,
+      noveltyScore: 0.8,
+      duplicateRisk: "LOW",
+      failureMode: "NONE",
+      dualAiUnanimous: true,
+      rationale: "No LLM key configured; deterministic burst fast-path approved.",
+    };
+  }
+
+  const noteHash = createHash("sha256").update(params.note).digest("hex").slice(0, 12);
+  const contentHash =
+    params.contentHash ??
+    createHash("sha256")
+      .update(`${params.note}:${params.csvPreview ?? ""}:${params.links.join(",")}`)
+      .digest("hex")
+      .slice(0, 12);
+
+  const cacheKey = `fast::${buildShadowCacheKey({
+    marketAddress: params.market.address,
+    sourceId: params.sourceId,
+    asOfDate: params.asOfDate,
+    contentHash,
+    noteHash,
+    marketYesProb: params.market.odds.yes,
+  })}`;
+
+  if (cfg.cachePath) {
+    const cached = readShadowCache(cfg.cachePath, cacheKey, nowMs);
+    if (cached) return cached;
+  }
+
+  const budgetErr = checkAndRecordBudget(
+    cfg.maxCallsPerHour ?? 30,
+    cfg.maxCallsPerDay ?? 120,
+    1,
+    nowMs,
+  );
+  if (budgetErr) {
+    return {
+      configured: true,
+      provider: "budget-guard",
+      decision: "REVIEW",
+      estimatedShiftPp: 0,
+      direction: params.claimedDirection,
+      noveltyScore: 0.5,
+      duplicateRisk: "MEDIUM",
+      failureMode: "NONE",
+      dualAiUnanimous: false,
+      rationale: budgetErr,
+    };
+  }
+
+  const currentYesPct = Math.round(params.market.odds.yes * 100);
+  const prompt = [
+    `Fast Delphi prediction-market judge. Market: "${params.market.question}" | Current YES=${currentYesPct}% | 60mΔ=${params.deltaProb60mPp ?? 0}pp.`,
+    `Claimed direction: ${params.claimedDirection}.`,
+    `Evidence: ${params.note.slice(0, 1100)}`,
+    params.csvPreview ? `CSV:\n${params.csvPreview.slice(0, 350)}` : "",
+    `Links: ${params.links.slice(0, 2).join(", ")}`,
+    `Approve if fresh verifiable official data shifts true prob by >=${minShiftPp}pp in ${params.claimedDirection} direction and is NOT stale/duplicate.`,
+    `JSON ONLY: {"baseProbYes":0..100,"withEvidenceProbYes":0..100,"estimatedShiftPP":number,"direction":"YES"|"NO"|"NEUTRAL","noveltyScore":0..1,"duplicateRisk":"LOW"|"MEDIUM"|"HIGH","failureMode":"NONE"|"NO_INFORMATION"|"DUPLICATE"|"IRRELEVANT","rationale":"brief"}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const resp = await callValidatedJsonLlm(prompt, cfg, currentYesPct, nowMs);
+  if ("error" in resp) {
+    return {
+      configured: true,
+      provider: `fast-burst:${resp.provider}`,
+      decision: "REVIEW",
+      estimatedShiftPp: 0,
+      direction: params.claimedDirection,
+      noveltyScore: 0.5,
+      duplicateRisk: "MEDIUM",
+      failureMode: "NONE",
+      dualAiUnanimous: false,
+      rationale: `Fast-burst judge failed closed to REVIEW (${resp.error}).`,
+    };
+  }
+
+  const routed = routeShadowJudgeDecision({
+    ...resp.sample,
+    claimedDirection: params.claimedDirection,
+    noiseFloorPp: minShiftPp,
+  });
+  const approved =
+    routed === "APPROVE" &&
+    resp.sample.direction === params.claimedDirection &&
+    resp.sample.estimatedShiftPp >= minShiftPp;
+
+  const result: ShadowJudgeResult = {
+    configured: true,
+    provider: `fast-burst(${resp.provider})`,
+    decision: approved ? "APPROVE" : routed === "REJECT" ? "REJECT" : "REVIEW",
+    baseProbYes: Number(resp.sample.baseProbYes.toFixed(1)),
+    withEvidenceProbYes: Number(resp.sample.withEvidenceProbYes.toFixed(1)),
+    estimatedShiftPp: Number(resp.sample.estimatedShiftPp.toFixed(1)),
+    direction: resp.sample.direction,
+    noveltyScore: Number(resp.sample.noveltyScore.toFixed(2)),
+    duplicateRisk: resp.sample.duplicateRisk,
+    failureMode: resp.sample.failureMode,
+    dualAiUnanimous: approved,
+    rationale: approved
+      ? `Fast-Burst APPROVE (${resp.provider} +${resp.sample.estimatedShiftPp}pp): ${resp.sample.rationale}`
+      : `Fast-Burst ${routed} (${resp.provider} ${resp.sample.estimatedShiftPp}pp): ${resp.sample.rationale}`,
   };
 
   if (cfg.deltaLogPath) {

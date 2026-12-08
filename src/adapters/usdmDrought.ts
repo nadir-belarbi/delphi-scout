@@ -30,13 +30,15 @@ interface UsdmRow {
 }
 
 export function parseUsdmCsv(csv: string): UsdmRow[] {
-  const lines = csv.trim().split(/\r?\n/).filter(Boolean);
+  const cleanCsv = csv.replace(/^\uFEFF/, "").trim();
+  const lines = cleanCsv.split(/\r?\n/).filter(Boolean);
   if (lines.length < 2) return [];
-  const header = lines[0]!.split(",").map((h) => h.trim().toLowerCase());
+  const stripCell = (v: string) => v.trim().replace(/^"+|"+$/g, "").trim();
+  const header = lines[0]!.split(",").map((h) => stripCell(h).toLowerCase());
   const idx = (name: string) => header.indexOf(name);
   const rows: UsdmRow[] = [];
   for (const line of lines.slice(1)) {
-    const c = line.split(",").map((v) => v.trim());
+    const c = line.split(",").map(stripCell);
     const d2 = Number(c[idx("d2")]);
     if (!Number.isFinite(d2)) continue;
     rows.push({
@@ -50,7 +52,12 @@ export function parseUsdmCsv(csv: string): UsdmRow[] {
       d4: Number(c[idx("d4")] ?? 0),
     });
   }
-  return rows.sort((a, b) => b.validStart.localeCompare(a.validStart));
+  return rows.sort((a, b) => {
+    const ta = Date.parse(a.validStart);
+    const tb = Date.parse(b.validStart);
+    if (Number.isFinite(ta) && Number.isFinite(tb)) return tb - ta;
+    return b.validStart.localeCompare(a.validStart);
+  });
 }
 
 export const usdmDroughtAdapter: PrimaryAdapter = {
@@ -111,6 +118,13 @@ export const usdmDroughtAdapter: PrimaryAdapter = {
     const gapPct = Number((latest.d2 - thresholdPct).toFixed(2));
     const asOfDate = latest.validStart || new Date(ctx.nowMs).toISOString().slice(0, 10);
     const nowIso = new Date(ctx.nowMs).toISOString();
+    // USDM map valid Tuesday (UTC day 2) officially releases Thursday 08:30 ET (13:30 UTC) = +2 days + 13:30Z
+    const validStartMs = Date.parse(`${asOfDate}T00:00:00Z`);
+    const validDow = Number.isFinite(validStartMs) ? new Date(validStartMs).getUTCDay() : -1;
+    const rawPubMs = Number.isFinite(validStartMs)
+      ? validStartMs + (validDow === 2 ? 2 : 0) * 24 * 3_600_000 + (13 * 60 + 30) * 60_000
+      : ctx.nowMs;
+    const publishedIso = new Date(Math.min(ctx.nowMs, rawPubMs)).toISOString();
 
     // Compute empirical weekly base rate of unchanged weeks and declines >= |gap| from fetched USDM history
     let unchangedWeeks = 0;
@@ -122,14 +136,18 @@ export const usdmDroughtAdapter: PrimaryAdapter = {
       if (gapPct > 0 && diff <= -gapPct) declinesGeGap += 1;
     }
 
-    // Fuse live Open-Meteo 6-station Oklahoma precipitation (observed + forecast Nov 24 -> Dec 1)
+    // Fuse live Open-Meteo 6-station Oklahoma precipitation (observed + forecast validStart -> validStart + 7d)
+    const pStart = latest.validStart || nowIso.slice(0, 10);
+    const pStartMs = Date.parse(`${pStart}T00:00:00Z`);
+    const pEnd = Number.isFinite(pStartMs)
+      ? new Date(pStartMs + 7 * 24 * 3_600_000).toISOString().slice(0, 10)
+      : new Date(ctx.nowMs + 7 * 24 * 3_600_000).toISOString().slice(0, 10);
+
     let precipStations: Array<{ name: string; totalIn: number }> = [];
     let avgPrecipIn: number | null = null;
     if (abbr === "OK") {
       const lats = OKLAHOMA_PRECIP_STATIONS.map((s) => s.lat).join(",");
       const lons = OKLAHOMA_PRECIP_STATIONS.map((s) => s.lon).join(",");
-      const pStart = latest.validStart || "2026-11-24";
-      const pEnd = "2026-12-01";
       const pUrl =
         `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}` +
         `&daily=precipitation_sum&precipitation_unit=inch&timezone=America%2FChicago` +
@@ -143,14 +161,20 @@ export const usdmDroughtAdapter: PrimaryAdapter = {
             | Array<{ daily?: { precipitation_sum?: number[] } }>
             | { daily?: { precipitation_sum?: number[] } };
           const arr = Array.isArray(pj) ? pj : [pj];
-          precipStations = OKLAHOMA_PRECIP_STATIONS.map((s, idx) => {
-            const sums = (arr[idx]?.daily?.precipitation_sum ?? []).filter((v) => Number.isFinite(v));
-            return {
+          const validStations: Array<{ name: string; totalIn: number }> = [];
+          for (let idx = 0; idx < OKLAHOMA_PRECIP_STATIONS.length; idx += 1) {
+            const s = OKLAHOMA_PRECIP_STATIONS[idx]!;
+            const sums = (arr[idx]?.daily?.precipitation_sum ?? []).filter(
+              (v): v is number => typeof v === "number" && Number.isFinite(v),
+            );
+            if (sums.length === 0) continue;
+            validStations.push({
               name: s.name,
               totalIn: Number(sums.reduce((a, b) => a + b, 0).toFixed(2)),
-            };
-          });
-          if (precipStations.length > 0) {
+            });
+          }
+          if (validStations.length >= 4) {
+            precipStations = validStations;
             avgPrecipIn = Number(
               (precipStations.reduce((s, x) => s + x.totalIn, 0) / precipStations.length).toFixed(2),
             );
@@ -162,18 +186,25 @@ export const usdmDroughtAdapter: PrimaryAdapter = {
     }
 
     // Determine direction & whether candidate must be capped at REVIEW
+    // Combine avgPrecipIn with gapPct instead of blindly overwriting direction when baseline is far from threshold
     let direction: EvidenceCard["direction"] = gapPct >= 0 ? "YES" : "NO";
     let forceReview = false;
     let forceReviewReason = "";
 
     if (avgPrecipIn !== null) {
-      if (avgPrecipIn < 0.15) {
+      if (Math.abs(gapPct) >= 3.0) {
+        direction = gapPct >= 0 ? "YES" : "NO";
+        if ((gapPct > 0 && avgPrecipIn >= 1.5) || (gapPct < 0 && avgPrecipIn < 0.15)) {
+          forceReview = true;
+          forceReviewReason = `Oklahoma 6-station rainfall (${avgPrecipIn} in) conflicts with USDM baseline gap (${gapPct} pp) — capped at REVIEW.`;
+        }
+      } else if (avgPrecipIn < 0.15 && gapPct >= -0.5) {
         direction = "YES";
-      } else if (avgPrecipIn >= 0.75) {
+      } else if (avgPrecipIn >= 0.75 && gapPct <= 1.5) {
         direction = "NO";
       } else {
         forceReview = true;
-        forceReviewReason = `Ambiguous Oklahoma 6-station rainfall (${avgPrecipIn} in between 0.15 and 0.75 in) with unchanged baseline (${latest.d2}% vs ${thresholdPct}%) — capped at REVIEW.`;
+        forceReviewReason = `Ambiguous Oklahoma 6-station rainfall (${avgPrecipIn} in) near threshold (${latest.d2}% vs ${thresholdPct}%, gap ${gapPct} pp) — capped at REVIEW.`;
       }
     } else if (Math.abs(wowDelta) < 0.01 && Math.abs(gapPct) < 1.0) {
       forceReview = true;
@@ -192,8 +223,8 @@ export const usdmDroughtAdapter: PrimaryAdapter = {
         String(Number((r.d2 - thresholdPct).toFixed(2))),
       ]),
       ...precipStations.map((st) => [
-        latest.validStart,
-        "2026-12-01",
+        pStart,
+        pEnd,
         `PRECIP_${st.name.replace(/\s+/g, "_")}`,
         String(st.totalIn),
         "inches_cum_precip",
@@ -204,16 +235,16 @@ export const usdmDroughtAdapter: PrimaryAdapter = {
 
     const stateCap = stateName.charAt(0).toUpperCase() + stateName.slice(1);
     const factText =
-      `Official USDM StateStatistics baseline (map valid ${latest.validStart} to ${latest.validEnd}; Dec 1 map releases Thu Dec 3 08:30 ET) places ${stateCap} D2+ at ` +
+      `Official USDM StateStatistics baseline (map valid ${latest.validStart} to ${latest.validEnd}) places ${stateCap} D2+ at ` +
       `${latest.d2}% (D3: ${latest.d3}%, D4: ${latest.d4}%; ${gapPct >= 0 ? "+" : ""}${gapPct} pp vs ${thresholdPct}% threshold; WoW delta ${wowDelta >= 0 ? "+" : ""}${wowDelta} pp; ` +
       `${unchangedWeeks}/${transitions} recent weeks unchanged, ${declinesGeGap}/${transitions} declined >=${Math.max(0, gapPct).toFixed(2)} pp). ` +
       (avgPrecipIn !== null
-        ? `Live 6-station Oklahoma Open-Meteo cumulative precipitation (${latest.validStart}–2026-12-01) averages ${avgPrecipIn} in (${precipStations.map((s) => `${s.name}:${s.totalIn}"`).join(", ")}).`
+        ? `Live ${precipStations.length}-station Oklahoma Open-Meteo cumulative precipitation (${pStart}–${pEnd}) averages ${avgPrecipIn} in (${precipStations.map((s) => `${s.name}:${s.totalIn}"`).join(", ")}).`
         : `No fresh physical precipitation feed attached.`);
 
     const whyNew =
       avgPrecipIn !== null
-        ? `Fuses USDM ${latest.validStart} baseline (${latest.d2}%) + historical transition base rates with fresh 6-station Oklahoma precipitation (${avgPrecipIn} in through Dec 1 cutoff).`
+        ? `Fuses USDM ${latest.validStart} baseline (${latest.d2}%) + historical transition base rates with fresh ${precipStations.length}-station Oklahoma precipitation (${avgPrecipIn} in through ${pEnd}).`
         : `USDM weekly table (${latest.validStart}) shows ${stateCap} D2+ at ${latest.d2}% (${wowDelta >= 0 ? "+" : ""}${wowDelta} pp WoW).`;
 
     const resolutionRelevance = `Directly evaluates the USDM ${stateCap} D2+ area metric (${latest.d2}% vs ${thresholdPct}% threshold; Dec 1 valid map released Thu Dec 3) with physical precipitation leading indicators.`;
@@ -255,6 +286,7 @@ export const usdmDroughtAdapter: PrimaryAdapter = {
         estimatedShiftPp: forceReview ? 4.5 : Number(Math.min(14, Math.max(5.5, 6 + Math.abs(gapPct) * 2)).toFixed(1)),
         rawExcerpt: `USDM ${abbr} ${latest.validStart}: D2=${latest.d2}% (WoW ${wowDelta}pp vs threshold ${thresholdPct}%); OK 6-station precip=${avgPrecipIn ?? "n/a"} in.`,
         stats: {
+          publishedIso,
           currentD2Pct: latest.d2,
           priorD2Pct: prior?.d2 ?? latest.d2,
           wowDeltaPp: wowDelta,

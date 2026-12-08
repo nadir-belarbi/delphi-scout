@@ -629,24 +629,31 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
 
   // ── Check 5: Anti-Hedge / Settlement Netting Protection ───────────────────
   // Only ACCEPTED or PENDING submissions hold live settlement exposure (rejected/duplicate subs earn $0 and do NOT hedge!)
+  const localDirectionById = new Map<string, EvidenceDirection>();
+  for (const entry of localLogEntries) {
+    if (entry.id && (entry.direction === "yes" || entry.direction === "no")) {
+      localDirectionById.set(entry.id, entry.direction);
+    }
+  }
   const priorDirections = new Set<EvidenceDirection>();
   const rejectedSubIds = new Set<string>();
   for (const prev of marketSubmissions) {
     const mktEntry = prev.markets.find((sm) => sm.marketAddress.toLowerCase() === marketAddrLower);
-    const verdictLower = (mktEntry?.verdict ?? "").toLowerCase();
+    const verdictNorm = (mktEntry?.verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
     const isRejectedOrDup =
       mktEntry?.status === "not_accepted" ||
-      (verdictLower.length > 0 && verdictLower !== "accepted");
+      (verdictNorm.length > 0 && verdictNorm !== "accepted");
     if (isRejectedOrDup) {
       rejectedSubIds.add(prev.id);
       continue;
     }
-    const inferred = inferDirectionFromNote(prev.note);
+    const inferred = localDirectionById.get(prev.id) ?? inferDirectionFromNote(prev.note);
     if (inferred) priorDirections.add(inferred);
   }
   for (const entry of marketClaims) {
     if (entry.id && rejectedSubIds.has(entry.id)) continue;
-    if (entry.verdict && entry.verdict.toLowerCase() !== "accepted") continue;
+    const entryVerdictNorm = (entry.verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+    if (entryVerdictNorm && entryVerdictNorm !== "accepted") continue;
     if (entry.kind === "submit" && entry.direction && entry.direction !== "neutral") {
       priorDirections.add(entry.direction);
     }

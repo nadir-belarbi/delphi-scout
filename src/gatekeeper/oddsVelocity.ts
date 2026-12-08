@@ -58,6 +58,16 @@ export class OddsHistoryStore {
           // skip corrupt line
         }
       }
+      for (const [key, arr] of this.snapshots.entries()) {
+        arr.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+        const newest = arr[arr.length - 1];
+        if (newest) {
+          const newestMs = Date.parse(newest.at);
+          if (Number.isFinite(newestMs)) {
+            this.lastWriteMs.set(key, newestMs);
+          }
+        }
+      }
     } catch {
       // resilient
     }
@@ -160,7 +170,48 @@ export class OddsHistoryStore {
     const potDrop6hUsdc =
       potNow !== null && potPrior !== null ? Number(Math.max(0, potPrior - potNow).toFixed(2)) : 0;
 
+    const deltaProb60mPp = snap60m ? Number(((currentYes - snap60m.yesProb) * 100).toFixed(1)) : 0;
+    const deltaProb6hPp = snap6h
+      ? Number(((currentYes - snap6h.yesProb) * 100).toFixed(1))
+      : deltaProb60mPp;
+
+    const moved60mSame =
+      Boolean(snap60m) &&
+      ((params.claimedDirection === "YES" && deltaProb60mPp >= 5) ||
+        (params.claimedDirection === "NO" && deltaProb60mPp <= -5));
+    const moved6hSame =
+      Boolean(snap6h) &&
+      ((params.claimedDirection === "YES" && deltaProb6hPp >= 6) ||
+        (params.claimedDirection === "NO" && deltaProb6hPp <= -6));
+
+    const movedSameDirection = moved60mSame || moved6hSame;
+    const sameDirMoveAbs = movedSameDirection
+      ? Math.max(Math.abs(moved60mSame ? deltaProb60mPp : 0), Math.abs(moved6hSame ? deltaProb6hPp : 0))
+      : 0;
+    const residualGapPp = Number(Math.max(0, params.modelEstimatedShiftPp - sameDirMoveAbs).toFixed(1));
+
+    const postAsOfTriggered = oddsTicksSinceAsOfDate >= 2;
+    const potDrainConfirmed = potDrop6hUsdc >= 2;
+
     if (!snap60m) {
+      if ((moved6hSame && (residualGapPp < 8 || potDrainConfirmed)) || potDrainConfirmed || postAsOfTriggered) {
+        return {
+          marketAddress: params.market.address,
+          currentYesProb: currentYes,
+          priorYesProb60m: null,
+          priorYesProb6h: snap6h?.yesProb ?? null,
+          has60mHistory: false,
+          deltaProb60mPp: 0,
+          deltaProb6hPp,
+          oddsTicksSinceAsOfDate,
+          potDrop6hUsdc,
+          movedSameDirection: moved6hSame,
+          pricedInTriggered: true,
+          residualGapPp,
+          decision: "REVIEW",
+          reason: `Odds-Velocity Circuit Breaker (no 60m snap): 6h Δ=${deltaProb6hPp}pp, post-asOf ticks=${oddsTicksSinceAsOfDate}, potDrop=$${potDrop6hUsdc} (residual ${residualGapPp}pp) -> REVIEW.`,
+        };
+      }
       return {
         marketAddress: params.market.address,
         currentYesProb: currentYes,
@@ -168,7 +219,7 @@ export class OddsHistoryStore {
         priorYesProb6h: snap6h?.yesProb ?? null,
         has60mHistory: false,
         deltaProb60mPp: 0,
-        deltaProb6hPp: snap6h ? Number(((currentYes - snap6h.yesProb) * 100).toFixed(1)) : 0,
+        deltaProb6hPp,
         oddsTicksSinceAsOfDate,
         potDrop6hUsdc,
         movedSameDirection: false,
@@ -180,27 +231,6 @@ export class OddsHistoryStore {
           : "No 60m odds baseline yet; recording current odds snapshot.",
       };
     }
-
-    const deltaProb60mPp = Number(((currentYes - snap60m.yesProb) * 100).toFixed(1));
-    const deltaProb6hPp = snap6h
-      ? Number(((currentYes - snap6h.yesProb) * 100).toFixed(1))
-      : deltaProb60mPp;
-
-    const moved60mSame =
-      (params.claimedDirection === "YES" && deltaProb60mPp >= 5) ||
-      (params.claimedDirection === "NO" && deltaProb60mPp <= -5);
-    const moved6hSame =
-      (params.claimedDirection === "YES" && deltaProb6hPp >= 6) ||
-      (params.claimedDirection === "NO" && deltaProb6hPp <= -6);
-
-    const movedSameDirection = moved60mSame || moved6hSame;
-    const sameDirMoveAbs = movedSameDirection
-      ? Math.max(Math.abs(moved60mSame ? deltaProb60mPp : 0), Math.abs(moved6hSame ? deltaProb6hPp : 0))
-      : 0;
-    const residualGapPp = Number(Math.max(0, params.modelEstimatedShiftPp - sameDirMoveAbs).toFixed(1));
-
-    const postAsOfTriggered = oddsTicksSinceAsOfDate >= 2;
-    const potDrainConfirmed = potDrop6hUsdc >= 2;
 
     if ((movedSameDirection && (residualGapPp < 8 || potDrainConfirmed)) || postAsOfTriggered) {
       return {

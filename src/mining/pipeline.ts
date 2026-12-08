@@ -3,13 +3,13 @@ import { PrimaryAdapterRegistry } from "../adapters/registry.js";
 import { evidenceCardToDiscoveredSource, type EvidenceCard } from "../adapters/types.js";
 import { DUAL_AI_BURST_FAST_TRACK_ADAPTERS, scoreEvNatsCandidate } from "../autopilot/ranker.js";
 import type { ConfigStore } from "../config.js";
-import type { DelphiScoutClient } from "../delphi/client.js";
+import { DelphiApiError, type DelphiScoutClient } from "../delphi/client.js";
 import { evaluateCrowdingGate } from "../gatekeeper/crowdingGate.js";
 import { auditEvidenceCard } from "../gatekeeper/deltaAuditor.js";
 import { evaluateInformationGain } from "../gatekeeper/informationGain.js";
 import { OddsHistoryStore } from "../gatekeeper/oddsVelocity.js";
 import { auditMarketResolutionSpec } from "../gatekeeper/resolutionAudit.js";
-import { runDualAiConsensusShadowJudge, runShadowJudge } from "../gatekeeper/shadowJudge.js";
+import { runFastBurstShadowJudge, runShadowJudge } from "../gatekeeper/shadowJudge.js";
 import { evaluateStaleSourceGuard } from "../gatekeeper/staleSource.js";
 import { buildCatalystSchedule, computeHourlyRateBudget, type CatalystWindow } from "../scheduler/catalystScheduler.js";
 import { AdapterScorecard } from "../tracker/adapterScorecard.js";
@@ -106,7 +106,7 @@ export class EvidenceMiningPipeline {
   constructor(
     private readonly config: ConfigStore,
     private readonly client: DelphiScoutClient,
-    private readonly evidenceLog: EvidenceLogStore,
+    public readonly evidenceLog: EvidenceLogStore,
     options?: {
       adapterRegistry?: PrimaryAdapterRegistry;
       outcomeLoop?: OutcomeFeedbackLoop;
@@ -128,11 +128,7 @@ export class EvidenceMiningPipeline {
       const recentSubs = (await this.client.listSubmissions({ limit: 50 })).data.items;
       for (const sub of recentSubs) {
         if (sub.status !== "judged") continue;
-        const mkt = sub.markets[0];
-        if (!mkt?.marketAddress || !mkt.verdict) continue;
         const adapterId = this.inferAdapterIdFromSubmission(sub);
-        const judgmentUsdc = Number(mkt.bounty?.amount ?? 0) / 1e6;
-        const settlementUpToUsd = Number(mkt.settlementUpTo ?? 0) / 1e6;
         const linkDomain = (() => {
           try {
             return new URL((sub.links ?? [])[0] ?? "").hostname.toLowerCase();
@@ -140,41 +136,47 @@ export class EvidenceMiningPipeline {
             return "unknown";
           }
         })();
-        this.outcomeLoop.recordOutcome({
-          at: sub.createdAt,
-          submissionId: sub.id,
-          marketId: mkt.marketAddress,
-          archetype: adapterId,
-          adapterId,
-          sourceDomain: linkDomain,
-          isPrimaryAdapter: adapterId !== "web-discovery",
-          noteTemplateId: "structured-4part",
-          verdict: normalizeVerdict(mkt.verdict),
-          reason: mkt.reason ?? "",
-          rewardUsdc: judgmentUsdc,
-          strikes: mkt.verdict === "manipulation" ? 1 : 0,
-        });
-        this.adapterScorecard.record({
-          at: sub.createdAt,
-          submissionId: sub.id,
-          marketAddress: mkt.marketAddress,
-          adapterId,
-          verdict: mkt.verdict,
-          judgmentUsdc,
-          settlementUpToUsd,
-          claimedShiftPp: 0,
-        });
-        this.verdictMonitor.record({
-          at: sub.createdAt,
-          submissionId: sub.id,
-          marketAddress: mkt.marketAddress,
-          marketFamily: adapterId === "web-discovery" ? "news" : adapterId.split("-")[0] ?? "general",
-          adapterId,
-          noteTemplateId: "structured-4part",
-          verdict: mkt.verdict,
-          judgmentUsdc,
-          settlementUpToUsd,
-        });
+        for (const mkt of sub.markets) {
+          if (!mkt?.marketAddress || !mkt.verdict) continue;
+          const normVerdict = mkt.verdict.trim().toLowerCase().replace(/\s+/g, "_");
+          const judgmentUsdc = Number(mkt.bounty?.amount ?? 0) / 1e6;
+          const settlementUpToUsd = Number(mkt.settlementUpTo ?? 0) / 1e6;
+          this.outcomeLoop.recordOutcome({
+            at: sub.createdAt,
+            submissionId: sub.id,
+            marketId: mkt.marketAddress,
+            archetype: adapterId,
+            adapterId,
+            sourceDomain: linkDomain,
+            isPrimaryAdapter: adapterId !== "web-discovery",
+            noteTemplateId: "structured-4part",
+            verdict: normalizeVerdict(mkt.verdict),
+            reason: mkt.reason ?? "",
+            rewardUsdc: judgmentUsdc,
+            strikes: normVerdict === "manipulation" ? 1 : 0,
+          });
+          this.adapterScorecard.record({
+            at: sub.createdAt,
+            submissionId: sub.id,
+            marketAddress: mkt.marketAddress,
+            adapterId,
+            verdict: normVerdict,
+            judgmentUsdc,
+            settlementUpToUsd,
+            claimedShiftPp: 0,
+          });
+          this.verdictMonitor.record({
+            at: sub.createdAt,
+            submissionId: sub.id,
+            marketAddress: mkt.marketAddress,
+            marketFamily: adapterId === "web-discovery" ? "news" : adapterId.split("-")[0] ?? "general",
+            adapterId,
+            noteTemplateId: "structured-4part",
+            verdict: normVerdict,
+            judgmentUsdc,
+            settlementUpToUsd,
+          });
+        }
       }
     } catch {
       // resilient in offline/demo cases
@@ -191,9 +193,10 @@ export class EvidenceMiningPipeline {
     if (/ir\.eia\.gov/i.test(link)) return "eia-natgas-storage";
     if (/usdmdataservices\.unl\.edu/i.test(link)) return "usdm-state-drought";
     if (/datatracker\.ietf\.org/i.test(link)) return "ietf-datatracker";
-    if (/nodejs\.org|go\.dev|api\.github\.com/i.test(link)) return "software-releases";
-    if (/wikipedia\.org/i.test(link)) return "wikipedia-siteinfo-articles";
-    if (/api\.openf1\.org/i.test(link)) return "openf1-abudhabi";
+    if (/nodejs\.org|go\.dev|api\.github\.com|github\.com/i.test(link)) return "software-releases";
+    if (/wikipedia\.org|wikimedia\.org/i.test(link)) return "wikipedia-siteinfo-articles";
+    if (/ecb\.europa\.eu|ec\.europa\.eu|destatis\.de/i.test(link)) return "eurostat-ecb-cpi-base-effect";
+    if (/api\.openf1\.org|api\.jolpi\.ca/i.test(link)) return "openf1-abudhabi";
     if (/lichess\.org|fide\.com/i.test(link)) return "fide-wc-live";
     return "web-discovery";
   }
@@ -281,8 +284,15 @@ export class EvidenceMiningPipeline {
         market,
         existingSubmissions,
       });
+      const effectivePubIso =
+        typeof card.stats?.publishedIso === "string"
+          ? card.stats.publishedIso
+          : card.asOfDate === card.retrievedAt.slice(0, 10)
+            ? card.retrievedAt
+            : card.asOfDate;
+
       const staleSource = evaluateStaleSourceGuard({
-        sourceDate: card.asOfDate,
+        sourceDate: effectivePubIso,
         numericValue: card.numericValue,
         priorValue: card.priorValue,
         hasFreshLeadingIndicator: Boolean(card.stats?.freshLeadingIndicator),
@@ -294,18 +304,12 @@ export class EvidenceMiningPipeline {
         .map((s) => s.createdAt.slice(0, 10))
         .sort()
         .pop();
+      const effectivePubDate = effectivePubIso.slice(0, 10);
       const isFreshOfficialUpdate = Boolean(
         existingSubmissions.length > 0 &&
           latestPriorSubDate &&
-          card.asOfDate > latestPriorSubDate,
+          (effectivePubDate > latestPriorSubDate || card.asOfDate > latestPriorSubDate),
       );
-
-      const effectivePubIso =
-        typeof card.stats?.publishedIso === "string"
-          ? card.stats.publishedIso
-          : card.asOfDate === card.retrievedAt.slice(0, 10)
-            ? card.retrievedAt
-            : card.asOfDate;
 
       const crowding = evaluateCrowdingGate({
         market,
@@ -322,7 +326,7 @@ export class EvidenceMiningPipeline {
         market,
         claimedDirection: card.direction,
         modelEstimatedShiftPp: card.estimatedShiftPp,
-        sourceAsOfDate: card.asOfDate,
+        sourceAsOfDate: effectivePubIso,
         require60mHistory: cfg.mode === "live",
       });
       const gatekeeper = evaluateInformationGain({
@@ -395,14 +399,14 @@ export class EvidenceMiningPipeline {
         opts?.isCatalystBurst &&
           DUAL_AI_BURST_FAST_TRACK_ADAPTERS.has(card.adapterId) &&
           baseGateApproveBeforeAudit &&
-          audit.decision === "REVIEW" &&
-          Math.abs(card.estimatedShiftPp) >= 8 &&
+          (audit.decision === "PASS" || audit.decision === "REVIEW") &&
+          Math.abs(card.estimatedShiftPp) >= 5 &&
           isStrictlyFreshBurst &&
           gatekeeper.hardBlocks.length === 0,
       );
 
       // ONLY invoke Shadow Judge when candidate has ALREADY cleared all deterministic gates (APPROVE)
-      // OR qualifies for the strict Catalyst-Burst Dual-AI Fast-Track (<=15m fresh, >=8pp shift, 0 blocks).
+      // OR qualifies for the Catalyst-Burst Fast-Track (<=15m fresh, >=5pp shift, 0 blocks).
       // Zero tokens burned on stale / REVIEW / BLOCK candidates across poll cycles!
       const shadow =
         gatekeeper.verdict === "APPROVE" && gatekeeper.hardBlocks.length === 0
@@ -420,7 +424,7 @@ export class EvidenceMiningPipeline {
               contentHash: cardContentHash,
             })
           : eligibleForDualAiFastTrack
-            ? await runDualAiConsensusShadowJudge({
+            ? await runFastBurstShadowJudge({
                 market,
                 note: bundle.note,
                 links: bundle.links,
@@ -431,7 +435,7 @@ export class EvidenceMiningPipeline {
                 sourceId: card.sourceId,
                 asOfDate: card.asOfDate,
                 contentHash: cardContentHash,
-                minShiftPp: 8,
+                minShiftPp: 5,
               })
             : null;
 
@@ -647,13 +651,33 @@ export class EvidenceMiningPipeline {
     let freshEntryState: EntryState | null = null;
     try {
       freshEntryState = (await this.client.getEntryState(cand.marketAddress)).data;
-    } catch {
+    } catch (err) {
+      if (cfg.mode === "live") {
+        throw new DelphiApiError(
+          503,
+          "server_error",
+          `Fail-closed preflight: unable to verify live entry-state before submit (${err instanceof Error ? err.message : String(err)}).`,
+          true,
+          null,
+          null,
+        );
+      }
       freshEntryState = null;
     }
     let freshLimits = null;
     try {
       freshLimits = (await this.client.getLimits()).data;
-    } catch {
+    } catch (err) {
+      if (cfg.mode === "live") {
+        throw new DelphiApiError(
+          503,
+          "server_error",
+          `Fail-closed preflight: unable to verify live limits/standing before submit (${err instanceof Error ? err.message : String(err)}).`,
+          true,
+          null,
+          null,
+        );
+      }
       freshLimits = null;
     }
     let freshExisting: Submission[] = [];
@@ -661,42 +685,86 @@ export class EvidenceMiningPipeline {
       freshExisting = (
         await this.client.listSubmissions({ market: cand.marketAddress, limit: 50 })
       ).data.items;
-    } catch {
+    } catch (err) {
+      if (cfg.mode === "live") {
+        throw new DelphiApiError(
+          503,
+          "server_error",
+          `Fail-closed preflight: unable to verify existing market submissions before submit (${err instanceof Error ? err.message : String(err)}).`,
+          true,
+          null,
+          null,
+        );
+      }
       freshExisting = [];
     }
     const { markets } = await this.client.listMarkets();
     const freshMarket = markets.find(
       (m) => m.address.toLowerCase() === cand.marketAddress.toLowerCase(),
     );
-    if (freshMarket) {
-      const latestPriorSubDate = freshExisting
-        .map((s) => s.createdAt.slice(0, 10))
-        .sort()
-        .pop();
-      const isFreshOfficialUpdate = Boolean(
-        cand.adapterId &&
-          cand.adapterId !== "rss-discovery-only" &&
-          cand.adapterId !== "tavily-discovery" &&
-          freshExisting.length > 0 &&
-          latestPriorSubDate &&
-          (cand.source.publishedAt ?? "").slice(0, 10) > latestPriorSubDate,
+    if (!freshMarket) {
+      throw new Error(
+        `Market ${cand.marketAddress} not found in live market list; refusing to skip Gatekeeper re-evaluation.`,
       );
-      const freshGate = evaluateInformationGain({
-        market: freshMarket,
-        source: cand.source,
-        note,
-        links,
-        attachments: cand.attachments,
-        entryState: freshEntryState,
-        limits: freshLimits,
-        existingSubmissions: freshExisting,
-        localLogEntries: this.evidenceLog.getForMarket(cand.marketAddress, cfg.mode),
-        approveThreshold: cfg.gatekeeperApproveThreshold,
-        reviewThreshold: cfg.gatekeeperReviewThreshold,
-        isFreshOfficialUpdate,
-      });
-      cand.gatekeeper = freshGate;
     }
+    const latestPriorSubDate = freshExisting
+      .map((s) => s.createdAt.slice(0, 10))
+      .sort()
+      .pop();
+    const isFreshOfficialUpdate = Boolean(
+      cand.adapterId &&
+        cand.adapterId !== "rss-discovery-only" &&
+        cand.adapterId !== "tavily-discovery" &&
+        freshExisting.length > 0 &&
+        latestPriorSubDate &&
+        (cand.source.publishedAt ?? "").slice(0, 10) > latestPriorSubDate,
+    );
+    const freshGate = evaluateInformationGain({
+      market: freshMarket,
+      source: cand.source,
+      note,
+      links,
+      attachments: cand.attachments,
+      entryState: freshEntryState,
+      limits: freshLimits,
+      existingSubmissions: freshExisting,
+      localLogEntries: this.evidenceLog.getForMarket(cand.marketAddress, cfg.mode),
+      approveThreshold: cfg.gatekeeperApproveThreshold,
+      reviewThreshold: cfg.gatekeeperReviewThreshold,
+      isFreshOfficialUpdate,
+    });
+
+    // Preserve prior non-Gatekeeper hard blocks so submitCandidate() can never erase them
+    if (cand.staleSource?.decision === "BLOCK") {
+      const reasons =
+        cand.staleSource.reasons.length > 0
+          ? cand.staleSource.reasons.map((r) => `Stale-Source Guard: ${r}`)
+          : ["Stale-Source Guard: Blocked stale source."];
+      freshGate.hardBlocks.push(...reasons);
+      freshGate.verdict = "BLOCK";
+    }
+    if (cand.auditorDecision === "BLOCK") {
+      const reasons =
+        cand.auditorReasons && cand.auditorReasons.length > 0
+          ? cand.auditorReasons.map((r) => `Delta Auditor: ${r}`)
+          : ["Delta Auditor: Blocked candidate."];
+      freshGate.hardBlocks.push(...reasons);
+      freshGate.verdict = "BLOCK";
+    }
+    if (cand.crowding?.decision === "BLOCK") {
+      const reasons =
+        cand.crowding.reasons.length > 0
+          ? cand.crowding.reasons.map((r) => `Crowding Gate: ${r}`)
+          : ["Crowding Gate: Market crowded."];
+      freshGate.hardBlocks.push(...reasons);
+      freshGate.verdict = "BLOCK";
+    }
+    if (cand.shadowJudge?.configured && cand.shadowJudge.decision === "REJECT") {
+      freshGate.hardBlocks.push(`Shadow Judge REJECT: ${cand.shadowJudge.rationale}`);
+      freshGate.verdict = "BLOCK";
+    }
+
+    cand.gatekeeper = freshGate;
 
     // Strike-shield, manipulation, PII, bookmaker, and 3-item schema blocks can NEVER be overridden
     const safetyCriticalBlocks = cand.gatekeeper.hardBlocks.filter((b) =>
@@ -738,6 +806,7 @@ export class EvidenceMiningPipeline {
         direction: cand.direction,
         language: cand.language,
         candidateId: cand.id,
+        isFreshOfficialUpdate,
       });
 
       cand.status = "submitted";
@@ -1001,7 +1070,7 @@ export class EvidenceMiningPipeline {
     const { markets } = await this.client.listMarkets();
     let submissions: Submission[] = [];
     try {
-      submissions = (await this.client.listSubmissions({ limit: 100 })).data.items;
+      submissions = await this.client.listAllSubmissions();
     } catch {
       submissions = [];
     }

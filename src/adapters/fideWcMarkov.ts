@@ -43,7 +43,12 @@ export interface FideMatchMarkovResult {
   probGukeshWinsMatchPct: number;
   probSindarovWinsMatchPct: number;
   probTiebreaksPct: number;
-  sensitivityByDrawRate: Array<{ drawRate: number; probSindarovLeadsG8Pct: number; probDecidedG14Pct: number }>;
+  sensitivityByDrawRate: Array<{
+    drawRate: number;
+    probSindarovLeadsG8Pct: number;
+    probSindarovLeadsOrTiedG8Pct: number;
+    probDecidedG14Pct: number;
+  }>;
   csvRows: string[][];
 }
 
@@ -184,6 +189,7 @@ export function computeFideWorldChampionshipMarkov(
     return {
       drawRate: dr,
       probSindarovLeadsG8Pct: Number((s.pSLeads8 * 100).toFixed(1)),
+      probSindarovLeadsOrTiedG8Pct: Number(((s.pSLeads8 + s.pTied8) * 100).toFixed(1)),
       probDecidedG14Pct: Number(((s.pGWins14 + s.pSWins14) * 100).toFixed(1)),
     };
   });

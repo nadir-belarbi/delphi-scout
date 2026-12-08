@@ -45,7 +45,11 @@ export async function readJsonBody(req: IncomingMessage): Promise<Record<string,
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
-  return JSON.parse(raw) as Record<string, unknown>;
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Request body must be a JSON object.");
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export async function handleApiRoute(
@@ -58,6 +62,16 @@ export async function handleApiRoute(
   const pathname = url.pathname;
 
   if (!pathname.startsWith("/api/")) return false;
+
+  if (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") {
+    const contentType = String(req.headers["content-type"] ?? "").trim().toLowerCase();
+    if (!contentType.startsWith("application/json")) {
+      sendJson(res, 415, {
+        error: "Mutating /api/* requests require Content-Type: application/json.",
+      });
+      return true;
+    }
+  }
 
   try {
     // GET /api/status — consolidated dashboard snapshot
@@ -183,6 +197,14 @@ export async function handleApiRoute(
       const maxPerMarket =
         typeof body.maxPerMarket === "number" && body.maxPerMarket > 0 ? body.maxPerMarket : 2;
 
+      if (autoSubmit && ctx.config.getInternal().mode === "live") {
+        sendJson(res, 400, {
+          error:
+            "Auto-Run Sprint (autoSubmit) is blocked in live mode to protect account standing. Use Catalyst-Clock Autopilot or manual review.",
+        });
+        return true;
+      }
+
       if (marketAddress) {
         const { markets } = await ctx.client.listMarkets();
         const found = markets.find((m) => m.address.toLowerCase() === marketAddress.toLowerCase());
@@ -249,8 +271,18 @@ export async function handleApiRoute(
       const links = Array.isArray(body.links)
         ? body.links.map((l) => String(l).trim()).filter(Boolean)
         : [];
-      const direction = (String(body.direction ?? "neutral") as EvidenceDirection);
-      const language = (String(body.language ?? "en") as SupportedLanguage);
+      const rawDirection = String(body.direction ?? "neutral").trim().toLowerCase();
+      if (rawDirection !== "yes" && rawDirection !== "no" && rawDirection !== "neutral") {
+        sendJson(res, 400, { error: 'Invalid direction. Expected "yes", "no", or "neutral".' });
+        return true;
+      }
+      const direction: EvidenceDirection = rawDirection;
+      const rawLanguage = String(body.language ?? "en").trim().toLowerCase();
+      if (rawLanguage !== "en" && rawLanguage !== "ar" && rawLanguage !== "fr" && rawLanguage !== "es") {
+        sendJson(res, 400, { error: 'Invalid language. Expected "en", "ar", "fr", or "es".' });
+        return true;
+      }
+      const language: SupportedLanguage = rawLanguage;
       const attachmentText = typeof body.attachmentText === "string" ? body.attachmentText.trim() : "";
       const rawAttName =
         typeof body.attachmentName === "string" && body.attachmentName.trim()
@@ -275,25 +307,41 @@ export async function handleApiRoute(
         return true;
       }
 
+      const cfg = ctx.config.getInternal();
       let entryState = null;
-      try {
-        entryState = (await ctx.client.getEntryState(market.address)).data;
-      } catch {
-        // let submit surface error
-      }
       let limits = null;
-      try {
-        limits = (await ctx.client.getLimits()).data;
-      } catch {
-        // optional
-      }
       let existingSubs: Awaited<ReturnType<typeof ctx.client.listSubmissions>>["data"]["items"] = [];
       try {
+        entryState = (await ctx.client.getEntryState(market.address)).data;
+      } catch (err) {
+        if (cfg.mode === "live") {
+          sendJson(res, 503, {
+            error: `Fail-closed preflight: unable to verify live entry-state (${err instanceof Error ? err.message : String(err)}).`,
+          });
+          return true;
+        }
+      }
+      try {
+        limits = (await ctx.client.getLimits()).data;
+      } catch (err) {
+        if (cfg.mode === "live") {
+          sendJson(res, 503, {
+            error: `Fail-closed preflight: unable to verify live limits/standing (${err instanceof Error ? err.message : String(err)}).`,
+          });
+          return true;
+        }
+      }
+      try {
         existingSubs = (await ctx.client.listSubmissions({ market: market.address })).data.items;
-      } catch {
+      } catch (err) {
+        if (cfg.mode === "live") {
+          sendJson(res, 503, {
+            error: `Fail-closed preflight: unable to verify existing market submissions (${err instanceof Error ? err.message : String(err)}).`,
+          });
+          return true;
+        }
         existingSubs = [];
       }
-      const cfg = ctx.config.getInternal();
       const localEntries = ctx.evidenceLog.getForMarket(market.address, cfg.mode);
 
       let domain = "manual-source";
@@ -429,7 +477,25 @@ export async function handleApiRoute(
       const body = await readJsonBody(req);
       const cfg = ctx.config.getInternal();
       const wallet = String(body.wallet ?? cfg.walletAddress ?? "").trim();
-      const area = String(body.area ?? "api") as FeedbackArea;
+      const rawArea = String(body.area ?? "api").trim().toLowerCase();
+      const validAreas = new Set<FeedbackArea>([
+        "api",
+        "keys",
+        "site",
+        "markets",
+        "judging",
+        "rewards",
+        "docs",
+        "other",
+      ]);
+      if (!validAreas.has(rawArea as FeedbackArea)) {
+        sendJson(res, 400, {
+          error:
+            'Invalid feedback area. Expected one of: "api", "keys", "site", "markets", "judging", "rewards", "docs", "other".',
+        });
+        return true;
+      }
+      const area = rawArea as FeedbackArea;
       const text = String(body.text ?? "").trim();
       const title = typeof body.title === "string" ? body.title.trim() : undefined;
       const marketId = typeof body.marketId === "string" ? body.marketId.trim() : undefined;
