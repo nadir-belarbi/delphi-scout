@@ -706,3 +706,74 @@ describe("FIX H5 — Idempotency Replay Guard & Live marketAddress Validation", 
     }
   });
 });
+
+describe("FIX H6 — Strict forceOverride Allowlist in Live Mode", () => {
+  it("H6: forceOverride in live mode refuses to bypass cap, cutoff, hourly limit, stale-source, crowding, or non-competition blocks", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h6-"));
+    try {
+      const market = makeTestMarket();
+      const config = new ConfigStore({
+        DELPHI_SCOUT_MODE: "live",
+        DELPHI_API_ACCESS_KEY: "dlph_test_h6_secret_1234",
+        DELPHI_EVIDENCE_LOG: path.join(dir, "ev.jsonl"),
+        DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+      });
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes("/markets.json")) {
+          return new Response(JSON.stringify([market]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/entry-state")) {
+          return new Response(
+            JSON.stringify({ canSubmit: true, remainingOnMarket: 3, submittedOnMarket: 0 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/limits")) {
+          return new Response(
+            JSON.stringify({ submitsPerHour: 5, submissionsPerMarket: 3, submitsLeftThisHour: 0 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/submissions")) {
+          return new Response(JSON.stringify({ items: [], nextCursor: null }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const client = new DelphiScoutClient(config, undefined, { fetch: mockFetch });
+      const evidenceLog = new EvidenceLogStore(path.join(dir, "ev.jsonl"));
+      const pipeline = new EvidenceMiningPipeline(config, client, evidenceLog);
+
+      // Candidate with hourly limit exhausted + stale-source BLOCK -> forceOverride MUST NOT bypass!
+      const cand = makeCandidate({
+        id: "cand-h6-stale",
+        auditorDecision: "PASS",
+        staleSource: {
+          passed: false,
+          decision: "BLOCK",
+          sourceDate: "2025-01-01",
+          ageHours: 9000,
+          zeroDeltaBlocked: false,
+          priorYearBlocked: true,
+          reasons: ["Stale prior-year vintage"],
+        },
+      });
+      (pipeline as unknown as { candidates: Map<string, EvidenceCandidate> }).candidates.set(cand.id, cand);
+
+      await assert.rejects(
+        () => pipeline.submitCandidate(cand.id, { forceOverride: true }),
+        /cannot override/i,
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -11,6 +11,8 @@ import type {
   Submission,
 } from "../types.js";
 
+export const OVERRIDABLE_LIVE_BLOCK_RE = /^Off-topic \/ low relevance/i;
+
 const MAX_ITEMS = 3;
 const MAX_NOTE_CHARS = 8000;
 const MAX_FILES_BYTES = 10 * 1024 * 1024;

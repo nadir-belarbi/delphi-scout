@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { CatalystClockAutopilot } from "../autopilot/catalystClock.js";
 import type { ConfigStore } from "../config.js";
 import { DelphiApiError, type DelphiScoutClient } from "../delphi/client.js";
-import { evaluateInformationGain } from "../gatekeeper/informationGain.js";
+import { evaluateInformationGain, OVERRIDABLE_LIVE_BLOCK_RE } from "../gatekeeper/informationGain.js";
 import type { EvidenceMiningPipeline } from "../mining/pipeline.js";
 import type { FrictionLogger } from "../telemetry/frictionLogger.js";
 import type { EvidenceLogStore } from "../tracker/evidenceLog.js";
@@ -224,7 +224,7 @@ export async function handleApiRoute(
     if (method === "POST" && pathname === "/api/scout") {
       const body = await readJsonBody(req);
       const marketAddress = typeof body.marketAddress === "string" ? body.marketAddress.trim() : "";
-      const autoSubmit = Boolean(body.autoSubmit);
+      const autoSubmit = body.autoSubmit === true;
       const maxPerMarket =
         typeof body.maxPerMarket === "number" && body.maxPerMarket > 0 ? body.maxPerMarket : 2;
 
@@ -289,7 +289,7 @@ export async function handleApiRoute(
         const submission = await ctx.pipeline.submitCandidate(candidateId, {
           note: typeof body.note === "string" ? body.note : undefined,
           links: Array.isArray(body.links) ? body.links.map(String) : undefined,
-          forceOverride: Boolean(body.forceOverride),
+          forceOverride: body.forceOverride === true,
         });
         const qualification = await ctx.pipeline.getQualificationProgress();
         sendJson(res, 200, { submission, qualification });
@@ -415,18 +415,23 @@ export async function handleApiRoute(
         reviewThreshold: cfg.gatekeeperReviewThreshold,
       });
 
-      const safetyCriticalBlocks = gate.hardBlocks.filter((b) =>
-        /manipulation|prompt-injection|Strike Shield|BLOCKED|Prohibited source|PII|1\.\.3 total items/i.test(b),
-      );
-      if (safetyCriticalBlocks.length > 0) {
+      const nonOverridableBlocks =
+        cfg.mode === "live"
+          ? gate.hardBlocks.filter((b) => !OVERRIDABLE_LIVE_BLOCK_RE.test(b))
+          : gate.hardBlocks.filter((b) =>
+              /manipulation|prompt-injection|Strike Shield|BLOCKED|Prohibited source|PII|1\.\.3 total items/i.test(
+                b,
+              ),
+            );
+      if (nonOverridableBlocks.length > 0) {
         sendJson(res, 422, {
-          error: `Safety-critical Gatekeeper block (cannot override): ${safetyCriticalBlocks.join(" | ")}`,
+          error: `Safety-critical Gatekeeper block (cannot override): ${nonOverridableBlocks.join(" | ")}`,
           gatekeeper: gate,
         });
         return true;
       }
 
-      if (gate.hardBlocks.length > 0 && !body.forceOverride) {
+      if (gate.hardBlocks.length > 0 && body.forceOverride !== true) {
         sendJson(res, 422, {
           error: `Gatekeeper blocked submission: ${gate.hardBlocks.join(" | ")}`,
           gatekeeper: gate,

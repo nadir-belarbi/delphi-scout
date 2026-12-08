@@ -6,7 +6,7 @@ import type { ConfigStore } from "../config.js";
 import { DelphiApiError, type DelphiScoutClient } from "../delphi/client.js";
 import { evaluateCrowdingGate } from "../gatekeeper/crowdingGate.js";
 import { auditEvidenceCard } from "../gatekeeper/deltaAuditor.js";
-import { evaluateInformationGain } from "../gatekeeper/informationGain.js";
+import { evaluateInformationGain, OVERRIDABLE_LIVE_BLOCK_RE } from "../gatekeeper/informationGain.js";
 import { OddsHistoryStore } from "../gatekeeper/oddsVelocity.js";
 import { auditMarketResolutionSpec } from "../gatekeeper/resolutionAudit.js";
 import { runFastBurstShadowJudge, runShadowJudge } from "../gatekeeper/shadowJudge.js";
@@ -791,17 +791,24 @@ export class EvidenceMiningPipeline {
 
     cand.gatekeeper = freshGate;
 
-    // Strike-shield, manipulation, PII, bookmaker, and 3-item schema blocks can NEVER be overridden
-    const safetyCriticalBlocks = cand.gatekeeper.hardBlocks.filter((b) =>
-      /manipulation|prompt-injection|Strike Shield|BLOCKED|Prohibited source|PII|1\.\.3 total items/i.test(b),
-    );
-    if (safetyCriticalBlocks.length > 0) {
+    // In LIVE mode, ONLY explicitly allowlisted soft blocks (Off-topic / low relevance) may ever be overridden.
+    // Cap, cutoff, hourly limit, stale-source, crowding, delta auditor, shadow REJECT, stance, dedup,
+    // manipulation, PII, bookmaker, non-competition, and schema blocks can NEVER be overridden!
+    const nonOverridableBlocks =
+      cfg.mode === "live"
+        ? cand.gatekeeper.hardBlocks.filter((b) => !OVERRIDABLE_LIVE_BLOCK_RE.test(b))
+        : cand.gatekeeper.hardBlocks.filter((b) =>
+            /manipulation|prompt-injection|Strike Shield|BLOCKED|Prohibited source|PII|1\.\.3 total items/i.test(
+              b,
+            ),
+          );
+    if (nonOverridableBlocks.length > 0) {
       throw new Error(
-        `Safety-critical Gatekeeper block (cannot override): ${safetyCriticalBlocks.join(" | ")}`,
+        `Safety-critical Gatekeeper block (cannot override): ${nonOverridableBlocks.join(" | ")}`,
       );
     }
 
-    if (!overrides?.forceOverride && cand.gatekeeper.hardBlocks.length > 0) {
+    if (overrides?.forceOverride !== true && cand.gatekeeper.hardBlocks.length > 0) {
       throw new Error(
         `Blocked by Information-Gain Gatekeeper: ${cand.gatekeeper.hardBlocks.join(" | ")}`,
       );
