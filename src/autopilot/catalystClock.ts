@@ -910,7 +910,13 @@ export class CatalystClockAutopilot {
           cand.expectedNats = ev.expectedNats;
           cand.priorityScore = ev.priorityScore;
 
-          const eligible = isAutopilotEligibleCandidate(cand, ev, cfg.mode, promotedSet);
+          const eligible = isAutopilotEligibleCandidate(
+            cand,
+            ev,
+            cfg.mode,
+            promotedSet,
+            Boolean(activeBurst),
+          );
           const payloadHash = computePayloadContentHash(cand.composedNote, cand.links, cand.attachments);
           const ledgerCheck = this.failedSubmitLedger.canAttempt(market.address, payloadHash, nowMs);
 
@@ -976,8 +982,8 @@ export class CatalystClockAutopilot {
 
       // Sort globally: eligible auto-submit winners FIRST, then by priorityScore
       ranked.sort((a, b) => {
-        const aElig = isAutopilotEligibleCandidate(a.candidate, a.ev, cfg.mode, promotedSet) ? 1 : 0;
-        const bElig = isAutopilotEligibleCandidate(b.candidate, b.ev, cfg.mode, promotedSet) ? 1 : 0;
+        const aElig = isAutopilotEligibleCandidate(a.candidate, a.ev, cfg.mode, promotedSet, Boolean(activeBurst)) ? 1 : 0;
+        const bElig = isAutopilotEligibleCandidate(b.candidate, b.ev, cfg.mode, promotedSet, Boolean(activeBurst)) ? 1 : 0;
         if (aElig !== bElig) return bElig - aElig;
         return b.ev.priorityScore - a.ev.priorityScore;
       });
@@ -992,7 +998,13 @@ export class CatalystClockAutopilot {
       }
 
       const toPick = (item: RankedEvCandidate, status: AutopilotWinnerPick["status"], subId?: string, error?: string): AutopilotWinnerPick => {
-        const eligible = isAutopilotEligibleCandidate(item.candidate, item.ev, cfg.mode, promotedSet);
+        const eligible = isAutopilotEligibleCandidate(
+          item.candidate,
+          item.ev,
+          cfg.mode,
+          promotedSet,
+          Boolean(activeBurst),
+        );
         const topReason =
           item.candidate.gatekeeper.hardBlocks[0] ??
           item.candidate.staleSource?.reasons[0] ??

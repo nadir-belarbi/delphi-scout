@@ -270,6 +270,7 @@ export function isAutopilotEligibleCandidate(
   ev: ExpectedGainResult,
   mode: "demo" | "live",
   promotedAdapters?: Set<string>,
+  isCatalystBurst = true,
 ): boolean {
   if (candidate.status === "submitted" || candidate.status === "dismissed") return false;
   if (candidate.gatekeeper.verdict !== "APPROVE") return false;
@@ -278,20 +279,23 @@ export function isAutopilotEligibleCandidate(
 
   if (mode === "live") {
     const adapterId = candidate.adapterId ?? "";
-    const dualAiFastTracked = Boolean(
-      DUAL_AI_BURST_FAST_TRACK_ADAPTERS.has(adapterId) &&
-        candidate.shadowJudge?.decision === "APPROVE" &&
-        (candidate.shadowJudge?.dualAiUnanimous === true || !candidate.shadowJudge?.configured),
+    const fastTracked = Boolean(
+      isCatalystBurst &&
+        DUAL_AI_BURST_FAST_TRACK_ADAPTERS.has(adapterId) &&
+        candidate.shadowJudge?.configured === true &&
+        candidate.shadowJudge.decision === "APPROVE" &&
+        (candidate.shadowJudge.fastTrackApproved === true ||
+          candidate.shadowJudge.dualAiUnanimous === true),
     );
     const allowedByPolicy =
       VERIFIED_AUTO_SUBMIT_ADAPTERS.has(adapterId) ||
       Boolean(promotedAdapters?.has(adapterId)) ||
-      dualAiFastTracked;
-    if (!allowedByPolicy || (ev.autoSubmitDisabledByPolicy && !dualAiFastTracked)) return false;
+      fastTracked;
+    if (!allowedByPolicy || (ev.autoSubmitDisabledByPolicy && !fastTracked)) return false;
     if (
       candidate.auditorDecision &&
       candidate.auditorDecision !== "PASS" &&
-      !(dualAiFastTracked && candidate.auditorDecision === "REVIEW")
+      !(fastTracked && candidate.auditorDecision === "REVIEW")
     ) {
       return false;
     }

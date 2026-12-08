@@ -147,7 +147,8 @@ describe("Pre-Burst Surgical Fixes (Dec 5 15:00 UTC)", () => {
     });
 
     assert.equal(result.decision, "APPROVE");
-    assert.equal(result.dualAiUnanimous, true);
+    assert.equal(result.dualAiUnanimous, false);
+    assert.equal(result.fastTrackApproved, true);
     assert.equal(result.estimatedShiftPp, 6.2);
     assert.equal(calledUrls.length, 1);
     assert.ok(calledUrls[0].includes("api.groq.com"));

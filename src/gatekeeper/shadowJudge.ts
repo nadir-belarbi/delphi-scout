@@ -17,6 +17,7 @@ export interface ShadowJudgeResult {
   failureMode: "NONE" | "NO_INFORMATION" | "DUPLICATE" | "IRRELEVANT";
   rationale: string;
   dualAiUnanimous?: boolean;
+  fastTrackApproved?: boolean;
 }
 
 export interface ShadowJudgeConfig {
@@ -194,6 +195,7 @@ export interface ValidatedShadowSample {
   failureMode: "NONE" | "NO_INFORMATION" | "DUPLICATE" | "IRRELEVANT";
   rationale: string;
   dualAiUnanimous?: boolean;
+  fastTrackApproved?: boolean;
 }
 
 /**
@@ -959,14 +961,15 @@ export async function runFastBurstShadowJudge(params: {
     return {
       configured: false,
       provider: "fast-burst:no-llm",
-      decision: "APPROVE",
-      estimatedShiftPp: minShiftPp,
+      decision: "SKIPPED_NO_LLM",
+      estimatedShiftPp: 0,
       direction: params.claimedDirection,
-      noveltyScore: 0.8,
-      duplicateRisk: "LOW",
+      noveltyScore: 0,
+      duplicateRisk: "MEDIUM",
       failureMode: "NONE",
-      dualAiUnanimous: true,
-      rationale: "No LLM key configured; deterministic burst fast-path approved.",
+      dualAiUnanimous: false,
+      fastTrackApproved: false,
+      rationale: "No LLM key configured; burst fast-track disabled (fail-closed).",
     };
   }
 
@@ -1063,9 +1066,10 @@ export async function runFastBurstShadowJudge(params: {
     noveltyScore: Number(resp.sample.noveltyScore.toFixed(2)),
     duplicateRisk: resp.sample.duplicateRisk,
     failureMode: resp.sample.failureMode,
-    dualAiUnanimous: approved,
+    dualAiUnanimous: false,
+    fastTrackApproved: approved,
     rationale: approved
-      ? `Fast-Burst APPROVE (${resp.provider} +${resp.sample.estimatedShiftPp}pp): ${resp.sample.rationale}`
+      ? `Fast-Burst single-model APPROVE (${resp.provider} +${resp.sample.estimatedShiftPp}pp): ${resp.sample.rationale}`
       : `Fast-Burst ${routed} (${resp.provider} ${resp.sample.estimatedShiftPp}pp): ${resp.sample.rationale}`,
   };
 

@@ -448,12 +448,16 @@ export class EvidenceMiningPipeline {
           gatekeeper.verdict = "REVIEW";
         } else if (
           eligibleForDualAiFastTrack &&
-          shadow.dualAiUnanimous &&
+          shadow.configured &&
+          (shadow.fastTrackApproved || shadow.dualAiUnanimous) &&
           shadow.decision === "APPROVE" &&
           gatekeeper.hardBlocks.length === 0
         ) {
           gatekeeper.verdict = "APPROVE";
-          gatekeeper.warnings.push(`Dual-AI Catalyst-Burst Fast-Track UNANIMOUS APPROVE: ${shadow.rationale}`);
+          const label = shadow.dualAiUnanimous
+            ? "Dual-AI Catalyst-Burst Fast-Track UNANIMOUS APPROVE"
+            : "Fast-Burst single-model APPROVE";
+          gatekeeper.warnings.push(`${label}: ${shadow.rationale}`);
         }
       }
 
@@ -476,6 +480,7 @@ export class EvidenceMiningPipeline {
               noveltyScore: shadow.noveltyScore,
               rationale: shadow.rationale,
               dualAiUnanimous: shadow.dualAiUnanimous,
+              fastTrackApproved: shadow.fastTrackApproved,
             }
           : undefined,
         crowding,

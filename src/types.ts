@@ -348,6 +348,7 @@ export interface EvidenceCandidate {
     noveltyScore: number;
     rationale: string;
     dualAiUnanimous?: boolean;
+    fastTrackApproved?: boolean;
   };
   crowding?: {
     decision: "PASS" | "REVIEW" | "BLOCK";
