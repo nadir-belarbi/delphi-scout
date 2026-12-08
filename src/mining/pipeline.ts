@@ -186,18 +186,30 @@ export class EvidenceMiningPipeline {
 
   private inferAdapterIdFromSubmission(sub: Submission): string {
     const link = (sub.links ?? [])[0] ?? "";
-    if (/api\.weather\.gov|ensemble-api\.open-meteo\.com/i.test(link)) return "nws-central-park-nyc";
-    if (/pegelonline\.wsv\.de/i.test(link)) return "pegelonline-rhine-kaub";
-    if (/olinda\.bcb\.gov\.br/i.test(link)) return "bcb-focus-ipca";
-    if (/api\.sejm\.gov\.pl/i.test(link)) return "sejm-budget-2027";
-    if (/ir\.eia\.gov/i.test(link)) return "eia-natgas-storage";
-    if (/usdmdataservices\.unl\.edu/i.test(link)) return "usdm-state-drought";
-    if (/datatracker\.ietf\.org/i.test(link)) return "ietf-datatracker";
-    if (/nodejs\.org|go\.dev|api\.github\.com|github\.com/i.test(link)) return "software-releases";
-    if (/wikipedia\.org|wikimedia\.org/i.test(link)) return "wikipedia-siteinfo-articles";
-    if (/ecb\.europa\.eu|ec\.europa\.eu|destatis\.de/i.test(link)) return "eurostat-ecb-cpi-base-effect";
-    if (/api\.openf1\.org|api\.jolpi\.ca/i.test(link)) return "openf1-abudhabi";
-    if (/lichess\.org|fide\.com/i.test(link)) return "fide-wc-live";
+    let host = "";
+    try {
+      host = new URL(link.trim()).hostname.toLowerCase();
+    } catch {
+      return "web-discovery";
+    }
+    const hostMatches = (domain: string): boolean => host === domain || host.endsWith(`.${domain}`);
+    if (hostMatches("ensemble-api.open-meteo.com")) return "open-meteo-ensemble";
+    if (hostMatches("api.weather.gov")) return "nws-central-park-nyc";
+    if (hostMatches("pegelonline.wsv.de")) return "pegelonline-rhine-kaub";
+    if (hostMatches("olinda.bcb.gov.br")) return "bcb-focus-ipca";
+    if (hostMatches("api.sejm.gov.pl")) return "sejm-budget-2027";
+    if (hostMatches("ir.eia.gov")) return "eia-natgas-storage";
+    if (hostMatches("usdmdataservices.unl.edu")) return "usdm-state-drought";
+    if (hostMatches("datatracker.ietf.org")) return "ietf-datatracker";
+    if (hostMatches("nodejs.org") || hostMatches("go.dev") || hostMatches("github.com")) {
+      return "software-releases";
+    }
+    if (hostMatches("wikipedia.org") || hostMatches("wikimedia.org")) return "wikipedia-siteinfo-articles";
+    if (hostMatches("ecb.europa.eu") || hostMatches("ec.europa.eu") || hostMatches("destatis.de")) {
+      return "eurostat-ecb-cpi-base-effect";
+    }
+    if (hostMatches("api.openf1.org") || hostMatches("api.jolpi.ca")) return "openf1-abudhabi";
+    if (hostMatches("lichess.org") || hostMatches("fide.com")) return "fide-wc-live";
     return "web-discovery";
   }
 

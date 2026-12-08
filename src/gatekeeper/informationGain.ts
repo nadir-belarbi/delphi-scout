@@ -1,4 +1,5 @@
 import { baseUnitsToUsdc } from "../util/money.js";
+import { isPrivateOrLocalHostname } from "./marketGuard.js";
 import type {
   AttachmentPayload,
   CompetitionMarket,
@@ -85,6 +86,12 @@ const PII_AND_SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
   { label: "personal email address", regex: /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i },
   { label: "EVM 64-hex private key", regex: /\b0x[0-9a-fA-F]{64}\b/ },
   { label: "Delphi API key", regex: /\bdlph_[A-Za-z0-9_-]{8,}\b/ },
+  { label: "Groq API key", regex: /\bgsk_[A-Za-z0-9]{20,}\b/ },
+  { label: "Tavily API key", regex: /\btvly-[A-Za-z0-9-]{16,}\b/ },
+  { label: "GitHub PAT token", regex: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+  { label: "GitHub classic token", regex: /\bghp_[A-Za-z0-9]{30,}\b/ },
+  { label: "Google/Gemini API key", regex: /\bAIza[0-9A-Za-z_-]{30,}\b/ },
+  { label: "Google AQ token", regex: /\bAQ\.[A-Za-z0-9._-]{20,}\b/ },
   { label: "Bearer auth token", regex: /\bBearer\s+[A-Za-z0-9._-]{16,}\b/i },
   { label: "API secret key", regex: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
 ];
@@ -118,7 +125,11 @@ export function normalizeUrl(raw: string): string {
   try {
     const u = new URL(raw.trim());
     u.hash = "";
+    u.protocol = u.protocol.toLowerCase();
     u.hostname = u.hostname.toLowerCase().replace(/^www\./, "");
+    if ((u.protocol === "https:" && u.port === "443") || (u.protocol === "http:" && u.port === "80")) {
+      u.port = "";
+    }
     const paramsToStrip = [
       "utm_source",
       "utm_medium",
@@ -133,7 +144,12 @@ export function normalizeUrl(raw: string): string {
       "mc_eid",
     ];
     for (const p of paramsToStrip) u.searchParams.delete(p);
-    return u.toString().replace(/\/+$/, "").toLowerCase();
+    u.searchParams.sort();
+    // Preserve case-sensitive path segments (e.g. Lichess broadcast round IDs)
+    const normalizedPath = u.pathname.replace(/\/+$/, "");
+    const portPart = u.port ? `:${u.port}` : "";
+    const queryPart = u.searchParams.toString();
+    return `${u.protocol}//${u.hostname}${portPart}${normalizedPath}${queryPart ? `?${queryPart}` : ""}`;
   } catch {
     return raw.trim().toLowerCase();
   }
@@ -150,7 +166,7 @@ export function tokenizeForDedup(text: string): Set<string> {
     .toLowerCase()
     .replace(/https?:\/\/\S+/g, " ")
     .split(/[^a-z0-9\u0600-\u06ff\u00c0-\u024f]+/i)
-    .filter((t) => t.length >= 4 && !stop.has(t));
+    .filter((t) => (t.length >= 4 || /^\d+$/.test(t)) && !stop.has(t));
   return new Set(tokens);
 }
 
@@ -199,13 +215,7 @@ function validateLinkUrl(raw: string): string | null {
     return `Unsupported URL protocol (${parsed.protocol}): ${raw}`;
   }
   const host = parsed.hostname.toLowerCase();
-  if (
-    LOCAL_OR_PRIVATE_HOSTS.has(host) ||
-    host.endsWith(".local") ||
-    /^10\.\d+\.\d+\.\d+$/.test(host) ||
-    /^192\.168\.\d+\.\d+$/.test(host) ||
-    /^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(host)
-  ) {
+  if (LOCAL_OR_PRIVATE_HOSTS.has(host) || isPrivateOrLocalHostname(host)) {
     return `Local/private network URL is unfetchable by the Delphi judge: ${raw}`;
   }
   return null;
@@ -282,8 +292,8 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   const cutoffMs = Date.parse(market.evidenceCutoffAt);
   const minutesToCutoff = Number.isFinite(cutoffMs) ? (cutoffMs - nowMs) / 60_000 : 9999;
   const standing = entryState?.standing ?? limits?.standing ?? null;
-  const strikesInWindow = standing?.strikes.inWindow ?? 0;
-  const strikesBlockAt = standing?.strikes.blockAt ?? 3;
+  const strikesInWindow = standing?.strikes?.inWindow ?? 0;
+  const strikesBlockAt = standing?.strikes?.blockAt ?? 10;
 
   if (!market.isCompetitionMarket) {
     hardBlocks.push("Market is not in competition.delphi.fyi/markets.json (does not count toward leaderboard rank).");

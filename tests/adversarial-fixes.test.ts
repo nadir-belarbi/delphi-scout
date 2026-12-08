@@ -8,7 +8,7 @@ import { isAutopilotEligibleCandidate, scoreEvNatsCandidate } from "../src/autop
 import { CatalystClockAutopilot, FailedSubmitLedger } from "../src/autopilot/catalystClock.js";
 import { ConfigStore } from "../src/config.js";
 import { DelphiApiError, DelphiScoutClient, normalizeCompetitionMarket } from "../src/delphi/client.js";
-import { evaluateInformationGain } from "../src/gatekeeper/informationGain.js";
+import { evaluateInformationGain, normalizeUrl, tokenizeForDedup } from "../src/gatekeeper/informationGain.js";
 import { evaluateMarketGuard, validateEvidenceUrls } from "../src/gatekeeper/marketGuard.js";
 import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
 import { buildCsvAttachment, buildExcerptTxtAttachment, composeEvidenceBundle } from "../src/mining/noteComposer.js";
@@ -1012,6 +1012,103 @@ describe("FIX M4 — CSV Formula Injection & Attachment Neutrality Hygiene", () 
           return true;
         },
       );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("FIX M5, M6, M7, M8 — Secret Linter, Numeric Dedup/URL Norm, Standing Null-Safety & Adapter Attribution", () => {
+  it("M5: informationGain blocks Groq, Tavily, GitHub PAT, Gemini, AQ, and ghp secret tokens", () => {
+    const market = makeTestMarket();
+    const baseCand = makeCandidate();
+    const secrets = [
+      "gsk_1234567890abcdefghij1234",
+      "tvly-abcdef1234567890abcd",
+      "github_pat_1234567890abcdefghij1234",
+      "AIzaSyA1234567890abcdefghij1234567890",
+      "AQ.Abcdef1234567890abcdefghij",
+      "ghp_1234567890abcdefghijklmnopqrstuv",
+    ];
+    for (const secret of secrets) {
+      const res = evaluateInformationGain({
+        market,
+        source: baseCand.source,
+        note: `EIA (2026-12-08): Working gas withdrawal 68 Bcf leaked=${secret}`,
+        links: baseCand.links,
+        attachments: [],
+        existingSubmissions: [],
+        localLogEntries: [],
+        nowMs: FROZEN_NOW,
+      });
+      assert.equal(res.verdict, "BLOCK", `Expected secret to be blocked: ${secret.slice(0, 8)}...`);
+    }
+  });
+
+  it("M6: tokenizeForDedup preserves numeric tokens and normalizeUrl preserves case-sensitive paths + sorts params", () => {
+    const toks = tokenizeForDedup("EIA reports 64 Bcf withdrawal vs 58 Bcf prior");
+    assert.ok(toks.has("64"));
+    assert.ok(toks.has("58"));
+
+    const lichessA = normalizeUrl("https://Lichess.org:443/api/broadcast/round/gBI5kKDi.pgn?b=2&a=1&utm_source=x");
+    const lichessB = normalizeUrl("https://lichess.org/api/broadcast/round/gBI5kKDi.pgn?a=1&b=2");
+    const lichessDifferentCase = normalizeUrl("https://lichess.org/api/broadcast/round/gbi5kkdi.pgn?a=1&b=2");
+    assert.equal(lichessA, lichessB);
+    assert.notEqual(lichessA, lichessDifferentCase, "Case-sensitive path IDs must not collide");
+  });
+
+  it("M7: evaluateInformationGain does not crash when standing omits strikes object", () => {
+    const market = makeTestMarket();
+    const cand = makeCandidate();
+    const res = evaluateInformationGain({
+      market,
+      source: cand.source,
+      note: cand.composedNote,
+      links: cand.links,
+      attachments: [],
+      limits: {
+        submitsPerHour: 5,
+        submissionsPerMarket: 3,
+        submitsLeftThisHour: 5,
+        dailyCapLeft: "1000000000",
+        dailyCapResetAt: null,
+        standing: {
+          tier: "standard",
+          submissionsPerMarket: 3,
+          restrictedReasons: [],
+          yield: { judgedPairs: 5, windowPairs: 20, minPairs: 5, value: 0.01, floor: 0 },
+          reputation: { settledPairs: 0, minSettled: 5, value: 0, floor: -1 },
+        } as unknown as import("../src/types.js").AccountStanding,
+      },
+      existingSubmissions: [],
+      localLogEntries: [],
+      nowMs: FROZEN_NOW,
+    });
+    assert.equal(res.verdict, "APPROVE");
+  });
+
+  it("M8: inferAdapterIdFromSubmission parses hostname strictly and splits open-meteo-ensemble", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-m8-"));
+    try {
+      const config = new ConfigStore({
+        DELPHI_SCOUT_MODE: "demo",
+        DELPHI_EVIDENCE_LOG: path.join(dir, "ev.jsonl"),
+        DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+      });
+      const client = new DelphiScoutClient(config);
+      const evidenceLog = new EvidenceLogStore(path.join(dir, "ev.jsonl"));
+      const pipeline = new EvidenceMiningPipeline(config, client, evidenceLog);
+      const infer = (url: string) =>
+        (pipeline as unknown as { inferAdapterIdFromSubmission: (s: { links: string[] }) => string }).inferAdapterIdFromSubmission({
+          links: [url],
+        });
+
+      assert.equal(infer("https://evil.com/?u=api.weather.gov"), "web-discovery");
+      assert.equal(infer("https://evil-api.weather.gov.attacker.com/x"), "web-discovery");
+      assert.equal(infer("https://ensemble-api.open-meteo.com/v1/ensemble"), "open-meteo-ensemble");
+      assert.equal(infer("https://api.weather.gov/gridpoints/OKX/34,38/forecast"), "nws-central-park-nyc");
+      assert.equal(infer("https://api.jolpi.ca/ergast/f1/current/qualifying.json"), "openf1-abudhabi");
+      assert.equal(infer("not a url"), "web-discovery");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

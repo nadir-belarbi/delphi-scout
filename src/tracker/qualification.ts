@@ -185,9 +185,9 @@ export function computeQualificationProgress(params: {
   }
 
   const effectiveStrikes = standing
-    ? Math.max(manipulationStrikes24h, standing.strikes.inWindow)
+    ? Math.max(manipulationStrikes24h, standing.strikes?.inWindow ?? 0)
     : manipulationStrikes24h;
-  const strikesBlockAt = standing?.strikes.blockAt ?? 3;
+  const strikesBlockAt = standing?.strikes?.blockAt ?? 10;
 
   const distinctMarketsCount = qualifiedMarketSet.size;
   const isQualified =

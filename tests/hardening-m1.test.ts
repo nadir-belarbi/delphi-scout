@@ -204,7 +204,7 @@ describe("M1 — SdkFindingsLogger & DelphiScoutClient Telemetry", () => {
       () =>
         client.submitEvidence({
           marketAddress: marketId,
-          note: "Fact (2026-12-01): second.",
+          note: "Update (2026-12-02): distinct gauge reading 182 cm at Kaub.",
           links: ["https://api.weather.gov/test2"],
         }),
       (err: unknown) => err instanceof DelphiApiError && err.status === 429,
