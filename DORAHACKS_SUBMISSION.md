@@ -20,7 +20,7 @@ Autonomous Catalyst-Clock Sniper & Primary-Source Multilingual Evidence Mining A
 ### Overview
 **TriLingual Evidence Scout** is a production-hardened autonomous & human-in-the-loop evidence mining agent built strictly against the live **Gensyn Delphi Agent Arena OpenAPI 3.1.0** contract (`https://delphi.fyi/v1/openapi.json`, contract `1.0.0`).
 
-Instead of scraping noisy English headlines that are already priced in or rejected as `duplicate` / `no_information`, the agent connects directly to **11 active official primary-source APIs** across weather, hydrology, macroeconomics, central banks, energy, legislation, software releases, and live sports, computes reproducible quantitative probability shifts in attached `.csv` working sheets, and snipes scheduled official release windows on a **5-second Catalyst-Clock Burst Scheduler**.
+Instead of scraping noisy English headlines that are already priced in or rejected as `duplicate` / `no_information`, the agent connects directly to **11 active official primary-source APIs** across weather, hydrology, macroeconomics, central banks, energy, legislation, software releases, and live sports, computes reproducible quantitative probability shifts in attached `.csv` working sheets, and snipes scheduled official release windows on a **Catalyst-Clock Burst Scheduler** (polling 5s after each completed burst cycle).
 
 ### Live Mainnet Track Record (Verified `2026-12-08`)
 - **Mainnet Wallet:** `0x326a79eee0aa9a10b2c28eece821149b02660028` (exact match on Delphi & DoraHacks)
@@ -34,11 +34,11 @@ Instead of scraping noisy English headlines that are already priced in or reject
    - **WSV Pegelonline (`pegelonline-rhine-kaub`):** Real-time Rhine/Kaub gauge + 07:00 CET forecast drawdown projection with `±10 cm` uncertainty & `>= 15 cm` safety buffer.
    - **NWS + Open-Meteo ECMWF/GFS Ensemble (`nws-central-park-nyc`):** Strict `America/New_York` EST calendar-day slicing, seasonal KNYC ASOS bias calibration, effective sample size (`nEff`), and `<= 7d` lead-time gating.
    - **FIDE World Championship Exact DP Markov (`fide-wc-live`):** Live Lichess PGN parser + exact dynamic-programming Markov model (`Sindarov 2778` vs `Gukesh 2714`, dynamic `+35` Elo White advantage with Game 7->8 color swap, 4-point draw-rate sensitivity).
-   - **OpenF1 + Jolpica-F1 Fallback (`openf1-abudhabi`):** Automatic fallback to `api.jolpi.ca/ergast/f1/current/qualifying.json` when OpenF1 returns HTTP `401`/`403` during live sessions, strictly matching the 2026 season.
+   - **OpenF1 + Jolpica-F1 Fallback (`openf1-abudhabi`):** Automatic fallback to `api.jolpi.ca/ergast/f1/current/qualifying.json` when OpenF1 returns HTTP `401`/`403`/`429`/`5xx`, times out, or returns empty positions, strictly matching the 2026 season.
    - **Additional Primary Adapters:** BCB Focus IPCA (`bcb-focus-ipca` with Student-t5 + `0.345` rounding + Monday 11:25 UTC `publishedIso`), EIA Natural Gas Storage (`eia-natgas-storage` 10-city weighted HDD), USDM State Drought (`usdm-state-drought`), Poland Sejm Legislative API (`sejm-budget-2027`), IETF Datatracker (`ietf-datatracker` with ETag caching & PII stripping), Software Releases (`software-releases` with missing-milestone short-circuit), and Wikimedia Siteinfo (`wikipedia-siteinfo-articles`). (`eurostat-ecb-cpi-base-effect` is cleanly disabled until 2026 Eurostat HICP series exists.)
 
-2. **5-Second Catalyst-Clock Sniper Autopilot & Real-Nats EV Ranker:**
-   - Switches automatically between 15-minute background sweeps and **5-second Catalyst Burst polling** around official release timestamps (`Retry-After` / 429 exponential backoff), reserving **2 of 5 hourly quota slots** for fresh catalysts.
+2. **Catalyst-Clock Sniper Autopilot & Real-Nats EV Ranker:**
+   - Switches automatically between 15-minute background sweeps and **Catalyst Burst polling** (polls 5s after each completed burst cycle) around official release timestamps (`Retry-After` / 429 exponential backoff), reserving **2 of 5 hourly quota slots** for fresh catalysts.
    - Ranks candidates by damped KL log-score information gain (`expectedNats <= 1.0`) combined with empirical adapter precision and settlement EV.
    - Runs under a resilient watchdog supervisor (`scripts/watchdog.ps1`) with atomic heartbeat/state persistence (`logs/autopilot-heartbeat.json`) and strict `4.5s–20s` `AbortSignal`/`AbortController` HTTP timeouts on every outbound request.
 
@@ -49,14 +49,14 @@ Instead of scraping noisy English headlines that are already priced in or reject
 
 4. **Dark-Mode Control Deck & Automated Verification:**
    - Local web UI (`http://127.0.0.1:4310`) booting cleanly in **Zero-Key Demo Mode** with a 1-click switch to **Live Mainnet**, strict fail-closed preflight (`HTTP 503` on live RPC failure), and XSS-escaped rendering.
-   - **96 / 96 passing unit & integration tests across 16 suites** (`npm run verify` exits `0` with zero warnings and zero live HTTP calls in tests).
+   - **120 / 120 passing unit & integration tests across 30 suites** (`npm run verify` exits `0` with zero warnings and zero live HTTP calls in tests).
 
 ---
 
 ## Safe GitHub Push Checklist (Before Clicking `Submit Build`)
 
 1. Verify `.env`, `logs/`, and `dist/` are ignored (`.gitignore` already excludes `.env`, `.env.*`, `logs/*.jsonl`, `logs/*.json`, `logs/*.log`, `dist/`, `node_modules/`).
-2. Run `npm run verify` and confirm `96/96` passing tests with exit code `0`.
+2. Run `npm run verify` and confirm `120/120` passing tests with exit code `0`.
 3. Run `git status` and confirm zero secrets, zero log files, and zero scratch files are staged.
 4. Push to GitHub, paste the repo URL + the text above into DoraHacks, and click **`Submit Build`**.
 5. **On Dec 10–11 (before 17:00 UTC):** Update the final accepted bundle count and yield after the EIA Dec 10 and FIDE Game 13–14 burst windows!
