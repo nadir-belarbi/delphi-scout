@@ -176,10 +176,15 @@ async function runFullBurstPipelineReplay(input: ReplayInput): Promise<{
 
   // 4. Dual-AI Catalyst-Burst Fast-Track mock (unanimous Groq + Gemini APPROVE >= 12pp)
   const dualAiFetch: typeof fetch = async (u) => {
+    const baseProbYes = Math.round(input.market.odds.yes * 100);
+    const withEvidenceProbYes = Math.min(
+      99,
+      Math.max(1, baseProbYes + (card.direction === "YES" ? 16 : -16)),
+    );
     const payload = JSON.stringify({
-      baseProbYes: Math.round(input.market.odds.yes * 100),
-      withEvidenceProbYes: card.direction === "YES" ? 80 : 20,
-      estimatedShiftPP: 16,
+      baseProbYes,
+      withEvidenceProbYes,
+      estimatedShiftPP: Math.abs(withEvidenceProbYes - baseProbYes),
       direction: card.direction,
       noveltyScore: 0.92,
       duplicateRisk: "LOW",

@@ -11,8 +11,19 @@ import { CatalystClockAutopilot, FailedSubmitLedger } from "../src/autopilot/cat
 import { ConfigStore } from "../src/config.js";
 import { DelphiApiError, DelphiScoutClient, normalizeCompetitionMarket } from "../src/delphi/client.js";
 import { evaluateInformationGain, normalizeUrl, tokenizeForDedup } from "../src/gatekeeper/informationGain.js";
-import { evaluateMarketGuard, validateEvidenceUrls } from "../src/gatekeeper/marketGuard.js";
-import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
+import {
+  evaluateMarketGuard,
+  formatDryRunReport,
+  runDryRunCoverageCycle,
+  validateEvidenceUrls,
+} from "../src/gatekeeper/marketGuard.js";
+import {
+  getProviderCircuitBreakerState,
+  resetShadowJudgeRuntimeState,
+  runFastBurstShadowJudge,
+  runShadowJudge,
+  validateShadowJudgeJson,
+} from "../src/gatekeeper/shadowJudge.js";
 import { buildCsvAttachment, buildExcerptTxtAttachment, composeEvidenceBundle } from "../src/mining/noteComposer.js";
 import { EvidenceMiningPipeline } from "../src/mining/pipeline.js";
 import { startControlDeckServer } from "../src/server/index.js";
@@ -1261,6 +1272,181 @@ describe("FIX M9, M10 & OpenF1 Fallback Broadening", () => {
         assert.equal(cards.length, 1, `Expected Jolpica fallback on OpenF1 ${failureMode}`);
         assert.equal(cards[0].sourceUrl, JOLPICA_F1_QUALIFYING_URL);
       }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("FIX D2, D3, D4, D6 & T6 — Dry-Run Wallet/Parity, Neutral Empty Markets, ShadowJudge Hygiene & Process Handlers", () => {
+  it("D2 & D3: dry-run does NOT default DoraHacks wallet, relabels SIMULATED projections, and uses autopilot eligibility in live mode", async () => {
+    const market = makeTestMarket();
+    const unverifiedCand = makeCandidate({
+      id: "cand-d3-unverified",
+      marketAddress: market.address,
+      adapterId: "unverified-adapter",
+      resolutionAudit: undefined,
+    });
+    const report = await runDryRunCoverageCycle({
+      mode: "live",
+      walletAddress: "0x1111111111111111111111111111111111111111",
+      // dorahacksWalletAddress intentionally omitted!
+      runScoutSweep: async () => ({ marketsScanned: 1, candidatesDiscovered: 1, submittedCount: 0 }),
+      listMarkets: async () => [market],
+      listSubmissions: async () => [],
+      getLimits: async () => null,
+      getCandidates: () => [unverifiedCand],
+      getLocalLogEntries: () => [],
+    });
+
+    // D2: missing DoraHacks wallet must NOT default to Delphi wallet
+    assert.equal(report.walletValid, false);
+    assert.match(report.walletBindingReason ?? "", /DoraHacks wallet not provided/i);
+    const formatted = formatDryRunReport(report);
+    assert.match(formatted, /DoraHacks wallet unset/i);
+
+    // D3: simulated projection label + autopilot eligibility parity
+    assert.match(formatted, /SIMULATED, not evidence/i);
+    assert.equal(report.eligibleCount, 0, "Live dry-run must use isAutopilotEligibleCandidate and reject unverified/unaudited candidate");
+  });
+
+  it("D4: empty live markets.json returns neutral competition-closed note (no '25 Nov 2026')", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-d4-"));
+    try {
+      const config = new ConfigStore({
+        DELPHI_SCOUT_MODE: "live",
+        DELPHI_API_ACCESS_KEY: "dlph_test_secret_key_1234",
+        DELPHI_EVIDENCE_LOG: path.join(dir, "ev.jsonl"),
+        DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+      });
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes("/markets.json")) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ markets: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+      const client = new DelphiScoutClient(config, undefined, { fetch: mockFetch });
+      const res = await client.listMarkets();
+      assert.equal(res.markets.length, 0);
+      assert.ok(!(res.note ?? "").includes("25 Nov 2026"), `Stale opening date leaked: ${res.note}`);
+      assert.match(res.note ?? "", /0 markets|not be open|ended/i);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("D6 / P0-13 / P1-7: validateShadowJudgeJson enforces shift consistency, HTTP 404 trips breaker, and disableEnvFallback blocks process.env LLM keys", async () => {
+    resetShadowJudgeRuntimeState();
+
+    // P1-7a: wildly inconsistent shift (base 40, withEvidence 42 -> delta 2, but claimed estimatedShiftPP=20)
+    const inconsistent = validateShadowJudgeJson(
+      JSON.stringify({
+        baseProbYes: 40,
+        withEvidenceProbYes: 42,
+        estimatedShiftPP: 20,
+        direction: "YES",
+        noveltyScore: 0.9,
+        duplicateRisk: "LOW",
+        failureMode: "NONE",
+        rationale: "Inconsistent probability shift claim.",
+      }),
+      40,
+    );
+    assert.equal(inconsistent, null, "Must reject |estimatedShiftPP - |withEvidence - base|| > 5");
+
+    // P1-7b: HTTP 404 model-not-found trips provider circuit breaker
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-d6-"));
+    try {
+      const market = makeTestMarket();
+      let calledUrls: string[] = [];
+      const mock404Fetch: typeof fetch = async (u) => {
+        calledUrls.push(String(u));
+        return new Response(JSON.stringify({ error: { message: "model not found" } }), { status: 404 });
+      };
+      await runShadowJudge({
+        market,
+        note: "EIA (2026-12-08): Net withdrawal 68 Bcf.",
+        links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+        claimedDirection: "YES",
+        nowMs: FROZEN_NOW,
+        config: {
+          geminiApiKey: "test-gem-key",
+          groqApiKey: "",
+          githubToken: "",
+          llmApiKey: "",
+          ollamaUrl: "",
+          deltaLogPath: path.join(dir, "delta.jsonl"),
+          cachePath: path.join(dir, "cache.json"),
+          fetchFn: mock404Fetch,
+        },
+      });
+      assert.ok(
+        !calledUrls.some((u) => u.includes("gemini-3.1-flash-lite-preview")),
+        `Dead model gemini-3.1-flash-lite-preview must be removed; called: ${calledUrls.join(",")}`,
+      );
+      assert.ok(
+        getProviderCircuitBreakerState("gemini", FROZEN_NOW) !== null,
+        "HTTP 404 must trip the gemini provider circuit breaker",
+      );
+
+      // P0-13: Even when GROQ_API_KEY is exported in process.env, disableEnvFallback makes ZERO outbound LLM calls
+      const prevGroq = process.env.GROQ_API_KEY;
+      process.env.GROQ_API_KEY = "gsk_fake_env_leak_guard_test_123456";
+      let leakedCalls = 0;
+      try {
+        resetShadowJudgeRuntimeState();
+        const res = await runShadowJudge({
+          market,
+          note: "EIA (2026-12-08): Net withdrawal 68 Bcf.",
+          links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+          claimedDirection: "YES",
+          nowMs: FROZEN_NOW,
+          config: {
+            disableEnvFallback: true,
+            deltaLogPath: path.join(dir, "delta2.jsonl"),
+            cachePath: path.join(dir, "cache2.json"),
+            fetchFn: async () => {
+              leakedCalls += 1;
+              return new Response("should never be called", { status: 500 });
+            },
+          },
+        });
+        assert.equal(leakedCalls, 0);
+        assert.equal(res.decision, "SKIPPED_NO_LLM");
+      } finally {
+        if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
+        else process.env.GROQ_API_KEY = prevGroq;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("T6: repeated startControlDeckServer calls do not accumulate process signal or unhandledRejection listeners", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-t6-"));
+    const beforeRej = process.listenerCount("unhandledRejection");
+    const beforeInt = process.listenerCount("SIGINT");
+    const beforeTerm = process.listenerCount("SIGTERM");
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        const config = new ConfigStore({
+          DELPHI_SCOUT_MODE: "demo",
+          DELPHI_EVIDENCE_LOG: path.join(dir, `ev-${i}.jsonl`),
+          DELPHI_FRICTION_LOG: path.join(dir, `fr-${i}.jsonl`),
+        });
+        const srv = await startControlDeckServer({ port: 0, host: "127.0.0.1", config });
+        await srv.close();
+      }
+      assert.equal(process.listenerCount("unhandledRejection"), beforeRej);
+      assert.equal(process.listenerCount("SIGINT"), beforeInt);
+      assert.equal(process.listenerCount("SIGTERM"), beforeTerm);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

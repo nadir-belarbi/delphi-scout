@@ -34,6 +34,10 @@ export interface ShadowJudgeConfig {
   deltaLogPath?: string;
   cachePath?: string;
   fetchFn?: typeof fetch;
+  /** When true, never read LLM API keys from process.env (prevents env leakage in demo mode/tests). */
+  disableEnvFallback?: boolean;
+  groqModels?: readonly string[];
+  geminiModels?: readonly string[];
 }
 
 /** 2-hour TTL with 5pp odds-bucket + full contentHash invalidation */
@@ -42,10 +46,28 @@ const SHADOW_PROMPT_VERSION = "v2.2.1";
 const PROVIDER_CIRCUIT_BREAKER_MS = 30 * 60_000; // 30-min per-provider cooldown on non-JSON / schema fail / 429
 
 const GITHUB_MODELS_URL = "https://models.github.ai/inference/chat/completions";
-/** Pinned model versions (no unpinned "-latest" aliases!) */
-const GEMINI_PINNED_MODELS = ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"] as const;
-const GROQ_PINNED_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"] as const;
+/** Default pinned model versions (no unpinned "-latest" aliases, no dead preview IDs; env-overridable via GROQ_MODELS / GEMINI_MODELS) */
+const DEFAULT_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"] as const;
+const DEFAULT_GROQ_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"] as const;
 const GITHUB_PINNED_MODELS = ["openai/gpt-4o-mini", "meta/meta-llama-3.1-8b-instruct"] as const;
+
+export function parseModelListEnv(raw: string | undefined, fallback: readonly string[]): readonly string[] {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return fallback;
+  const parsed = trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && s.length <= 120 && !/\s/.test(s));
+  return parsed.length > 0 ? parsed : fallback;
+}
+
+export function getGeminiPinnedModels(env: NodeJS.ProcessEnv = process.env): readonly string[] {
+  return parseModelListEnv(env.GEMINI_MODELS, DEFAULT_GEMINI_MODELS);
+}
+
+export function getGroqPinnedModels(env: NodeJS.ProcessEnv = process.env): readonly string[] {
+  return parseModelListEnv(env.GROQ_MODELS, DEFAULT_GROQ_MODELS);
+}
 
 interface CachedShadowEntry {
   cachedAt: string;
@@ -233,6 +255,8 @@ export function validateShadowJudgeJson(
   if (!Number.isFinite(baseP) || baseP < 0 || baseP > 100) return null;
   if (!Number.isFinite(evP) || evP < 0 || evP > 100) return null;
   if (!Number.isFinite(shift) || Math.abs(shift) > 100) return null;
+  // Consistency check: claimed shift must roughly agree with |withEvidenceProbYes - baseProbYes| (<= 5pp tolerance)
+  if (Math.abs(Math.abs(shift) - Math.abs(evP - baseP)) > 5) return null;
   if (!Number.isFinite(novelty) || novelty < 0 || novelty > 1) return null;
   if (dir !== "YES" && dir !== "NO" && dir !== "NEUTRAL") return null;
   if (dup !== "LOW" && dup !== "MEDIUM" && dup !== "HIGH") return null;
@@ -304,7 +328,7 @@ async function callValidatedJsonLlm(
       }
       if (!res.ok) {
         lastError = `HTTP ${res.status}`;
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
           tripProviderBreaker(providerKey, lastError, undefined, nowMs);
           return null;
         }
@@ -333,20 +357,22 @@ async function callValidatedJsonLlm(
     return null;
   };
 
-  // 1. Groq (pinned models only — never override with custom LLM_MODEL)
+  // 1. Groq (pinned models or env-overridable GROQ_MODELS — never override with custom LLM_MODEL)
   if (cfg.groqApiKey) {
+    const groqModels = cfg.groqModels ?? getGroqPinnedModels();
     const hit = await tryOpenAiCompatible(
       "groq",
       "https://api.groq.com/openai/v1/chat/completions",
       cfg.groqApiKey,
-      GROQ_PINNED_MODELS,
+      groqModels,
     );
     if (hit) return hit;
   }
 
-  // 2. Gemini (pinned versions only, API key in x-goog-api-key header)
+  // 2. Gemini (pinned versions or env-overridable GEMINI_MODELS, API key in x-goog-api-key header)
   if (cfg.geminiApiKey && !getProviderCircuitBreakerState("gemini", nowMs)) {
-    for (const model of GEMINI_PINNED_MODELS) {
+    const geminiModels = cfg.geminiModels ?? getGeminiPinnedModels();
+    for (const model of geminiModels) {
       lastProvider = `gemini:${model}`;
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
       const res = await fetchFn(url, {
@@ -374,6 +400,10 @@ async function callValidatedJsonLlm(
       }
       if (!res.ok) {
         lastError = `HTTP ${res.status}`;
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          tripProviderBreaker("gemini", lastError, undefined, nowMs);
+          break;
+        }
         continue;
       }
 
@@ -468,7 +498,7 @@ export async function runShadowJudge(params: {
   nowMs?: number;
   config?: ShadowJudgeConfig;
 }): Promise<ShadowJudgeResult> {
-  const env = process.env;
+  const env = params.config?.disableEnvFallback ? ({} as NodeJS.ProcessEnv) : process.env;
   const nowMs = params.nowMs ?? Date.now();
   const enableGithubModels = env.ENABLE_GITHUB_MODELS === "true";
   const cfg: ShadowJudgeConfig = {
@@ -722,7 +752,7 @@ export async function runDualAiConsensusShadowJudge(params: {
   nowMs?: number;
   config?: ShadowJudgeConfig;
 }): Promise<ShadowJudgeResult> {
-  const env = process.env;
+  const env = params.config?.disableEnvFallback ? ({} as NodeJS.ProcessEnv) : process.env;
   const nowMs = params.nowMs ?? Date.now();
   const minShiftPp = params.minShiftPp ?? 8;
   const cfg: ShadowJudgeConfig = {
@@ -943,7 +973,7 @@ export async function runFastBurstShadowJudge(params: {
   nowMs?: number;
   config?: ShadowJudgeConfig;
 }): Promise<ShadowJudgeResult> {
-  const env = process.env;
+  const env = params.config?.disableEnvFallback ? ({} as NodeJS.ProcessEnv) : process.env;
   const nowMs = params.nowMs ?? Date.now();
   const minShiftPp = params.minShiftPp ?? 5;
   const cfg: ShadowJudgeConfig = {

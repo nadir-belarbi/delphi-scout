@@ -10,6 +10,11 @@ import { DelphiApiError, DelphiScoutClient, normalizeCompetitionMarket } from ".
 import { EvidenceMiningPipeline } from "../src/mining/pipeline.js";
 import { startControlDeckServer } from "../src/server/index.js";
 import { EvidenceLogStore } from "../src/tracker/evidenceLog.js";
+import type { EvidenceCandidate } from "../src/types.js";
+
+const FROZEN_NOW = Date.parse("2026-12-08T12:00:00Z");
+const FROZEN_CLOSE_ISO = new Date(FROZEN_NOW + 48 * 3_600_000).toISOString();
+const FROZEN_CUTOFF_ISO = new Date(FROZEN_NOW + 36 * 3_600_000).toISOString();
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -29,7 +34,7 @@ describe("Phase 1–2 Security Audit & Fail-Closed Regression Suite", () => {
     const base = {
       address: "0x1111111111111111111111111111111111111111",
       question: "Will test market resolve YES?",
-      closeAt: "2026-12-15T16:00:00Z",
+      closeAt: FROZEN_CLOSE_ISO,
     };
 
     assert.equal(normalizeCompetitionMarket({ ...base, odds: { yes: Number.NaN } }), null);
@@ -196,8 +201,8 @@ describe("Phase 1–2 Security Audit & Fail-Closed Regression Suite", () => {
               question: "Will EIA weekly gas report exceed 50 Bcf?",
               status: "open",
               odds: { yes: 0.45, no: 0.55 },
-              closeAt: "2026-12-10T16:00:00Z",
-              evidenceCutoffAt: "2026-12-10T15:00:00Z",
+              closeAt: FROZEN_CLOSE_ISO,
+              evidenceCutoffAt: FROZEN_CUTOFF_ISO,
             },
           ]),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -328,18 +333,61 @@ describe("Phase 1–2 Security Audit & Fail-Closed Regression Suite", () => {
       const evidenceLog = new EvidenceLogStore(path.join(dir, "ev.jsonl"));
       const pipeline = new EvidenceMiningPipeline(config, client, evidenceLog);
 
-      // Seed a candidate via demo-style scout or direct map inspection via scoutMarket
-      const { markets } = await client.listMarkets();
-      // Switch to demo briefly to seed a candidate, then live to test submitCandidate fail-closed
-      config.update({ mode: "demo" });
-      await pipeline.scoutMarket(markets[0], { autoSubmit: false });
-      const cands = pipeline.getCandidates();
-      assert.ok(cands.length > 0);
-      config.update({ mode: "live" });
+      // T4: Explicitly construct and inject a candidate via test seam (no demo-adapter dependency)
+      const explicitCand: EvidenceCandidate = {
+        id: "cand-explicit-preflight-test",
+        marketAddress: marketAddr,
+        marketQuestion: "Will test market resolve YES?",
+        language: "en",
+        direction: "yes",
+        adapterId: "eia-natgas-storage",
+        source: {
+          id: "src-explicit-preflight-test",
+          language: "en",
+          title: "EIA Weekly Natural Gas Storage Report",
+          publisher: "U.S. EIA",
+          domain: "ir.eia.gov",
+          url: "https://ir.eia.gov/ngs/ngs.html?date=2026-12-08",
+          publishedAt: new Date(FROZEN_NOW - 10 * 60_000).toISOString(),
+          retrievedAt: new Date(FROZEN_NOW).toISOString(),
+          authorityTier: "official_registry",
+          excerpt: "EIA (2026-12-08): Lower 48 net withdrawal 64 Bcf.",
+          englishSummary: "EIA (2026-12-08): Lower 48 net withdrawal 64 Bcf.",
+          keyMetricOrFact: "Lower 48 net withdrawal 64 Bcf",
+          direction: "yes",
+          estimatedShiftPp: 12,
+          judgeFetchRisk: "low",
+          isLiveFetched: true,
+        },
+        composedNote: "EIA (2026-12-08): Lower 48 net withdrawal reported at 64 Bcf.",
+        links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+        attachments: [],
+        gatekeeper: {
+          verdict: "APPROVE",
+          totalScore: 88,
+          breakdown: {
+            authorityScore: 25,
+            freshnessScore: 18,
+            multilingualEdgeScore: 7,
+            calculationEdgeScore: 15,
+            marketEntropyScore: 13,
+            dedupClearanceScore: 10,
+          },
+          estimatedConfidenceDeltaPp: 12,
+          expectedValueUsdc: 4.5,
+          hardBlocks: [],
+          warnings: [],
+          checks: [],
+          bundleItemCount: 2,
+        },
+        status: "discovered",
+        createdAt: new Date(FROZEN_NOW).toISOString(),
+      };
+      pipeline.seedCandidateForTest(explicitCand);
       failEntryState = true;
 
       await assert.rejects(
-        () => pipeline.submitCandidate(cands[0].id),
+        () => pipeline.submitCandidate(explicitCand.id),
         (err: unknown) => {
           assert.ok(err instanceof DelphiApiError);
           assert.equal(err.status, 503);

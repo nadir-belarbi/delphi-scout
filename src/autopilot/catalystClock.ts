@@ -409,15 +409,15 @@ export class CatalystClockAutopilot {
       onCycleLog?: (summary: AutopilotCycleSummary) => void;
     },
   ) {
+    const logDir = path.dirname(this.config.getInternal().evidenceLogPath);
     this.calendarEvents = options?.calendarEvents ?? loadCatalystCalendar(options?.calendarPath);
-    this.logPath = options?.logPath ?? path.resolve(PROJECT_ROOT, "logs", "autopilot-log.jsonl");
-    this.heartbeatPath =
-      options?.heartbeatPath ?? path.resolve(PROJECT_ROOT, "logs", "autopilot-heartbeat.json");
-    this.killSwitchPath =
-      options?.killSwitchPath ?? path.resolve(PROJECT_ROOT, "logs", "KILL_SWITCH");
-    this.deltaLogPath =
-      options?.deltaLogPath ?? path.resolve(PROJECT_ROOT, "logs", "delta-log.jsonl");
-    this.failedSubmitLedger = new FailedSubmitLedger(options?.failedSubmitsPath);
+    this.logPath = options?.logPath ?? path.join(logDir, "autopilot-log.jsonl");
+    this.heartbeatPath = options?.heartbeatPath ?? path.join(logDir, "autopilot-heartbeat.json");
+    this.killSwitchPath = options?.killSwitchPath ?? path.join(logDir, "KILL_SWITCH");
+    this.deltaLogPath = options?.deltaLogPath ?? path.join(logDir, "delta-log.jsonl");
+    this.failedSubmitLedger = new FailedSubmitLedger(
+      options?.failedSubmitsPath ?? path.join(logDir, "failed-submits.json"),
+    );
     this.onCycleLog = options?.onCycleLog;
   }
 

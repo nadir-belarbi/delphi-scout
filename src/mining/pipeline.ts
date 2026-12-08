@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { PrimaryAdapterRegistry } from "../adapters/registry.js";
 import { evidenceCardToDiscoveredSource, type EvidenceCard } from "../adapters/types.js";
 import {
@@ -107,6 +108,7 @@ export class EvidenceMiningPipeline {
   public readonly oddsHistory: OddsHistoryStore;
   public readonly adapterScorecard: AdapterScorecard;
   public readonly verdictMonitor: VerdictMonitor;
+  private readonly logDir: string;
 
   constructor(
     private readonly config: ConfigStore,
@@ -120,11 +122,32 @@ export class EvidenceMiningPipeline {
       verdictMonitor?: VerdictMonitor;
     },
   ) {
-    this.adapterRegistry = options?.adapterRegistry ?? new PrimaryAdapterRegistry();
-    this.outcomeLoop = options?.outcomeLoop ?? new OutcomeFeedbackLoop();
-    this.oddsHistory = options?.oddsHistory ?? new OddsHistoryStore();
-    this.adapterScorecard = options?.adapterScorecard ?? new AdapterScorecard();
-    this.verdictMonitor = options?.verdictMonitor ?? new VerdictMonitor();
+    this.logDir = path.dirname(this.config.getInternal().evidenceLogPath);
+    this.adapterRegistry =
+      options?.adapterRegistry ??
+      new PrimaryAdapterRegistry({
+        statePath: path.join(this.logDir, "adapter-state.json"),
+        frictionPath: path.join(this.logDir, "adapter-friction.jsonl"),
+      });
+    this.outcomeLoop =
+      options?.outcomeLoop ??
+      new OutcomeFeedbackLoop(
+        path.join(this.logDir, "verdicts.jsonl"),
+        path.join(this.logDir, "quarantined-domains.json"),
+      );
+    this.oddsHistory =
+      options?.oddsHistory ?? new OddsHistoryStore(path.join(this.logDir, "odds-history.jsonl"));
+    this.adapterScorecard =
+      options?.adapterScorecard ??
+      new AdapterScorecard(path.join(this.logDir, "adapter-scorecard.json"));
+    this.verdictMonitor =
+      options?.verdictMonitor ??
+      new VerdictMonitor(path.join(this.logDir, "verdict-monitor.json"));
+  }
+
+  /** Test seam to register an explicitly constructed candidate without relying on demo adapters. */
+  seedCandidateForTest(candidate: EvidenceCandidate): void {
+    this.candidates.set(candidate.id, candidate);
   }
 
   async syncRecentVerdicts(): Promise<void> {
@@ -433,6 +456,11 @@ export class EvidenceMiningPipeline {
       // ONLY invoke Shadow Judge when candidate has ALREADY cleared all deterministic gates (APPROVE)
       // OR qualifies for the Catalyst-Burst Fast-Track (<=15m fresh, >=5pp shift, 0 blocks).
       // Zero tokens burned on stale / REVIEW / BLOCK candidates across poll cycles!
+      const shadowCfg = {
+        deltaLogPath: path.join(this.logDir, "delta-log.jsonl"),
+        cachePath: path.join(this.logDir, "shadow-cache.json"),
+        disableEnvFallback: cfg.mode === "demo",
+      };
       const shadow =
         gatekeeper.verdict === "APPROVE" && gatekeeper.hardBlocks.length === 0
           ? await runShadowJudge({
@@ -447,6 +475,7 @@ export class EvidenceMiningPipeline {
               sourceId: card.sourceId,
               asOfDate: card.asOfDate,
               contentHash: cardContentHash,
+              config: shadowCfg,
             })
           : eligibleForDualAiFastTrack
             ? await runFastBurstShadowJudge({
@@ -461,6 +490,7 @@ export class EvidenceMiningPipeline {
                 asOfDate: card.asOfDate,
                 contentHash: cardContentHash,
                 minShiftPp: 5,
+                config: shadowCfg,
               })
             : null;
 
