@@ -29,6 +29,7 @@ describe("Phase 1–2 Security Audit & Fail-Closed Regression Suite", () => {
     const base = {
       address: "0x1111111111111111111111111111111111111111",
       question: "Will test market resolve YES?",
+      closeAt: "2026-12-15T16:00:00Z",
     };
 
     assert.equal(normalizeCompetitionMarket({ ...base, odds: { yes: Number.NaN } }), null);

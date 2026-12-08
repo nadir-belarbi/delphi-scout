@@ -214,7 +214,7 @@ export class DemoDelphiSimulator {
   constructor(options?: { preAcceptTerms?: boolean; seedInitialSubmissions?: boolean }) {
     this.markets = buildDemoMarkets();
     for (const m of this.markets) {
-      this.potRemainingByMarket.set(m.address.toLowerCase(), Math.round(m.judgmentPotUsdc * 1_000_000));
+      this.potRemainingByMarket.set(m.address.toLowerCase(), Math.round((m.judgmentPotUsdc ?? 20) * 1_000_000));
     }
     this.termsAcceptedAt =
       options?.preAcceptTerms === false ? null : new Date(Date.now() - 3600_000).toISOString();
@@ -309,7 +309,7 @@ export class DemoDelphiSimulator {
     this.dailyRewardUsedBaseUnits = 0;
     this.strikeTimestampsMs = [];
     for (const m of this.markets) {
-      this.potRemainingByMarket.set(m.address.toLowerCase(), Math.round(m.judgmentPotUsdc * 1_000_000));
+      this.potRemainingByMarket.set(m.address.toLowerCase(), Math.round((m.judgmentPotUsdc ?? 20) * 1_000_000));
     }
     this.termsAcceptedAt = new Date(Date.now() - 3600_000).toISOString();
     if (seedInitialSubmissions) {

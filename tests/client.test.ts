@@ -265,14 +265,13 @@ describe("DelphiScoutClient — Live OpenAPI 3.1.0 Contract & Telemetry", () => 
     assert.equal(lim.data.standing?.tier, "trusted");
     assert.equal(lim.data.standing?.strikes.blockAt, 3);
 
-    // Invalid closeAt must not throw RangeError
-    const normalized = normalizeCompetitionMarket({
+    // Invalid closeAt / missing odds must fail closed (return null) rather than throw RangeError or fabricate 0.5/72h
+    const normalizedInvalid = normalizeCompetitionMarket({
       address: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       question: "Invalid date safety test?",
       closeAt: "not-a-valid-date",
     });
-    assert.ok(normalized);
-    assert.ok(Number.isFinite(Date.parse(normalized.evidenceCutoffAt)));
+    assert.equal(normalizedInvalid, null);
 
     // Demo simulator returns 409 not_retryable for judged submission
     const demoConfig = new ConfigStore({ DELPHI_SCOUT_MODE: "demo" });

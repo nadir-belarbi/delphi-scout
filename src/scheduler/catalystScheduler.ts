@@ -80,7 +80,7 @@ export function buildCatalystSchedule(params: {
 
     const adapterMultiplier = hasPrimaryAdapter ? 8.0 : 0.4;
     const sweetSpotMultiplier = inSweetSpot ? 1.4 : 0.35;
-    const potWeight = Math.max(5, Math.min(25, m.judgmentPotUsdc));
+    const potWeight = Math.max(5, Math.min(25, m.judgmentPotUsdc ?? 10));
     // First-slot preference: never spend all 3 slots on one market at once
     const slotFreshnessMultiplier = usedSlots === 0 ? 1.0 : usedSlots === 1 ? 0.45 : 0.15;
 

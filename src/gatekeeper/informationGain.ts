@@ -367,7 +367,7 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   } else {
     const rawPotBase = entryState
       ? Number(entryState.judgementPotRemainingBaseUnits)
-      : market.judgmentPotUsdc * 1_000_000;
+      : (market.judgmentPotUsdc ?? 0) * 1_000_000;
     const potBase = Number.isFinite(rawPotBase) ? rawPotBase : 0;
     if (potBase <= 0) {
       warnings.push("Market judgment reward pot is empty (0 USDC.e); accepted evidence can only earn at settlement.");
@@ -855,8 +855,8 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   // Estimate confidence delta (percentage points) and expected USDC.e payout
   const rawPotUsdc = entryState
     ? Number(entryState.judgementPotRemainingBaseUnits) / 1_000_000
-    : market.judgmentPotUsdc;
-  const potUsdc = Number.isFinite(rawPotUsdc) ? rawPotUsdc : market.judgmentPotUsdc;
+    : (market.judgmentPotUsdc ?? 0);
+  const potUsdc = Number.isFinite(rawPotUsdc) ? rawPotUsdc : (market.judgmentPotUsdc ?? 0);
 
   const estimatedConfidenceDeltaPp = Number(
     (
@@ -870,7 +870,7 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       ? 0
       : Number(
           Math.min(
-            potUsdc + market.settlementPotUsdc * 0.35,
+            potUsdc + (market.settlementPotUsdc ?? 0) * 0.35,
             (totalScore / 100) * entropy * (potUsdc > 0 ? 7.5 : 2.5),
           ).toFixed(2),
         );

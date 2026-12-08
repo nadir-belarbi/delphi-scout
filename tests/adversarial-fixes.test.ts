@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import { isAutopilotEligibleCandidate, scoreEvNatsCandidate } from "../src/autopilot/ranker.js";
 import { CatalystClockAutopilot, FailedSubmitLedger } from "../src/autopilot/catalystClock.js";
 import { ConfigStore } from "../src/config.js";
-import { DelphiApiError, DelphiScoutClient } from "../src/delphi/client.js";
+import { DelphiApiError, DelphiScoutClient, normalizeCompetitionMarket } from "../src/delphi/client.js";
 import { evaluateInformationGain } from "../src/gatekeeper/informationGain.js";
 import { evaluateMarketGuard, validateEvidenceUrls } from "../src/gatekeeper/marketGuard.js";
 import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
@@ -826,5 +826,48 @@ describe("FIX H7 — validateEvidenceUrls Scheme, Private Host & Query Hardening
       const res = validateEvidenceUrls([u]);
       assert.equal(res.valid, true, `Real adapter URL MUST be allowed: ${u} (${JSON.stringify(res.blockedUrls)})`);
     }
+  });
+});
+
+describe("FIX M1 — normalizeCompetitionMarket Strict Odds Pair & Date Fail-Closed", () => {
+  it("M1: validates odds pair sums, handles {1,99}, fails closed on missing odds or missing dates, and preserves missing pots", () => {
+    const validDates = {
+      closeAt: new Date(FROZEN_NOW + 48 * 3600_000).toISOString(),
+      evidenceCutoffAt: new Date(FROZEN_NOW + 36 * 3600_000).toISOString(),
+    };
+    const base = {
+      address: "0x1111111111111111111111111111111111111111",
+      question: "Will test market resolve YES?",
+      ...validDates,
+    };
+
+    // {yes: 1, no: 99} -> percentage pair -> 0.01 / 0.99 (NOT 1.00 / 0.99!)
+    const pct1 = normalizeCompetitionMarket({ ...base, odds: { yes: 1, no: 99 } });
+    assert.ok(pct1);
+    assert.equal(pct1.odds.yes, 0.01);
+    assert.equal(pct1.odds.no, 0.99);
+
+    // {yes: 0.4, no: 0.7} -> sum 1.1 != 1 -> null
+    assert.equal(normalizeCompetitionMarket({ ...base, odds: { yes: 0.4, no: 0.7 } }), null);
+
+    // Missing odds AND missing spotImpliedProbabilities -> null (no 0.5 fabrication)
+    assert.equal(normalizeCompetitionMarket({ ...base }), null);
+
+    // Missing BOTH closeAt and evidenceCutoffAt -> null (no now+72h fabrication)
+    assert.equal(
+      normalizeCompetitionMarket({
+        address: base.address,
+        question: base.question,
+        odds: { yes: 0.55, no: 0.45 },
+        closeAt: "not-a-date",
+      }),
+      null,
+    );
+
+    // {yes: 62, no: 38} -> 0.62 / 0.38
+    const pct62 = normalizeCompetitionMarket({ ...base, odds: { yes: 62, no: 38 } });
+    assert.ok(pct62);
+    assert.equal(pct62.odds.yes, 0.62);
+    assert.equal(pct62.odds.no, 0.38);
   });
 });

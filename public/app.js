@@ -240,7 +240,9 @@ function renderMarkets() {
       const slotsLeft = entry ? entry.remainingOnMarket : maxSlots;
       const potLeft = entry
         ? formatUsdc(entry.judgementPotRemainingBaseUnits)
-        : `$${m.judgmentPotUsdc.toFixed(2)}`;
+        : typeof m.judgmentPotUsdc === "number"
+          ? `$${m.judgmentPotUsdc.toFixed(2)}`
+          : "--";
       const langs = (m.priorityLanguages || ["en"])
         .map((l) => `<span class="lang-chip lang-${escapeHtml(l)}">${escapeHtml(String(l).toUpperCase())}</span>`)
         .join("");

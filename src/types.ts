@@ -115,8 +115,8 @@ export interface CompetitionMarket {
   evidenceCutoffAt: string;
   resolutionCriteria: string;
   dataSources: string[];
-  judgmentPotUsdc: number;
-  settlementPotUsdc: number;
+  judgmentPotUsdc?: number | null;
+  settlementPotUsdc?: number | null;
   regionHint?: string;
   priorityLanguages?: SupportedLanguage[];
   isCompetitionMarket: boolean;

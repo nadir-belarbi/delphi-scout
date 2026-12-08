@@ -205,9 +205,20 @@ export function scoreEvNatsCandidate(params: {
   const maxSettlementUsd = 15.0;
   const estimatedSettlementUsd = Number((pResolveCorrect * maxSettlementUsd).toFixed(2));
 
-  // Pot depletion factor
-  const potLeft = market.judgmentPotUsdc ?? 20;
-  const potFactor = potLeft < 1 ? 0.1 : potLeft < 5 ? 0.5 : 1.0;
+  // Pot depletion factor (missing pot treated conservatively at 0.5x)
+  const potLeft =
+    typeof market.judgmentPotUsdc === "number" && Number.isFinite(market.judgmentPotUsdc)
+      ? market.judgmentPotUsdc
+      : null;
+  let potFactor = 1.0;
+  if (potLeft === null) {
+    potFactor = 0.5;
+    reasons.push("Judgment pot metadata missing: conservative 0.5x pot weight.");
+  } else if (potLeft < 1) {
+    potFactor = 0.1;
+  } else if (potLeft < 5) {
+    potFactor = 0.5;
+  }
 
   // Risk penalty (velocity priced-in + high external crowding)
   const riskPenalty =

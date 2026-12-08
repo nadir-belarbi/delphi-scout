@@ -49,9 +49,40 @@ function parseHeaderNumber(val: string | null): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+export function parseOddsPair(
+  rawYes: unknown,
+  rawNo?: unknown,
+): { yes: number; no: number } | null {
+  if (typeof rawYes !== "number" || !Number.isFinite(rawYes) || rawYes < 0 || rawYes > 100) {
+    return null;
+  }
+  if (rawNo !== undefined) {
+    if (typeof rawNo !== "number" || !Number.isFinite(rawNo) || rawNo < 0 || rawNo > 100) {
+      return null;
+    }
+    const sum = rawYes + rawNo;
+    if (Math.abs(sum - 1) <= 0.02) {
+      return {
+        yes: Number(Math.max(0, Math.min(1, rawYes)).toFixed(4)),
+        no: Number(Math.max(0, Math.min(1, rawNo)).toFixed(4)),
+      };
+    }
+    if (Math.abs(sum - 100) <= 2) {
+      return {
+        yes: Number(Math.max(0, Math.min(1, rawYes / 100)).toFixed(4)),
+        no: Number(Math.max(0, Math.min(1, rawNo / 100)).toFixed(4)),
+      };
+    }
+    return null;
+  }
+  const yes = rawYes > 1 ? rawYes / 100 : rawYes;
+  const clampedYes = Number(Math.max(0, Math.min(1, yes)).toFixed(4));
+  return { yes: clampedYes, no: Number((1 - clampedYes).toFixed(4)) };
+}
+
 /**
  * Normalizes a `/markets.json` or `/markets` record into our unified CompetitionMarket schema.
- * Handles both fractional odds (0.42) and percentage odds (42), plus array vs `{ markets }` wrappers.
+ * Fails closed (returns null) on missing/malformed/inconsistent odds or missing valid cutoff/close dates.
  */
 export function normalizeCompetitionMarket(raw: Record<string, unknown>): CompetitionMarket | null {
   const address = String(raw.address ?? raw.id ?? "").trim();
@@ -61,46 +92,19 @@ export function normalizeCompetitionMarket(raw: Record<string, unknown>): Compet
   const question = String(raw.question ?? metadata?.question ?? "").trim();
   if (!question) return null;
 
-  const rawOdds = (raw.odds as { yes?: number; no?: number } | undefined) ?? undefined;
+  const rawOdds = (raw.odds as { yes?: unknown; no?: unknown } | undefined) ?? undefined;
   const spotProbs = Array.isArray(raw.spotImpliedProbabilities)
-    ? (raw.spotImpliedProbabilities as number[])
+    ? (raw.spotImpliedProbabilities as unknown[])
     : undefined;
 
-  let yes = 0.5;
+  let parsedOdds: { yes: number; no: number } | null = null;
   if (rawOdds !== undefined) {
-    if (
-      typeof rawOdds.yes !== "number" ||
-      !Number.isFinite(rawOdds.yes) ||
-      rawOdds.yes < 0 ||
-      rawOdds.yes > 100
-    ) {
-      return null;
-    }
-    yes = rawOdds.yes > 1 ? rawOdds.yes / 100 : rawOdds.yes;
+    parsedOdds = parseOddsPair(rawOdds.yes, rawOdds.no);
   } else if (spotProbs !== undefined && spotProbs.length > 0) {
-    if (
-      typeof spotProbs[0] !== "number" ||
-      !Number.isFinite(spotProbs[0]) ||
-      spotProbs[0] < 0 ||
-      spotProbs[0] > 100
-    ) {
-      return null;
-    }
-    yes = spotProbs[0] > 1 ? spotProbs[0] / 100 : spotProbs[0];
+    parsedOdds = parseOddsPair(spotProbs[0], spotProbs.length > 1 ? spotProbs[1] : undefined);
   }
-  yes = Math.max(0, Math.min(1, yes));
-
-  let no = Number((1 - yes).toFixed(4));
-  if (rawOdds && rawOdds.no !== undefined) {
-    if (
-      typeof rawOdds.no !== "number" ||
-      !Number.isFinite(rawOdds.no) ||
-      rawOdds.no < 0 ||
-      rawOdds.no > 100
-    ) {
-      return null;
-    }
-    no = rawOdds.no > 1 ? rawOdds.no / 100 : rawOdds.no;
+  if (!parsedOdds) {
+    return null;
   }
 
   const closeAt =
@@ -115,11 +119,12 @@ export function normalizeCompetitionMarket(raw: Record<string, unknown>): Compet
   const closeMs = closeAt ? Date.parse(closeAt) : Number.NaN;
   const rawCutoffMs =
     typeof raw.evidenceCutoffAt === "string" ? Date.parse(raw.evidenceCutoffAt) : Number.NaN;
+  if (!Number.isFinite(rawCutoffMs) && !Number.isFinite(closeMs)) {
+    return null;
+  }
   const evidenceCutoffAt = Number.isFinite(rawCutoffMs)
     ? String(raw.evidenceCutoffAt)
-    : Number.isFinite(closeMs)
-      ? new Date(closeMs - 24 * 3600_000).toISOString()
-      : new Date(Date.now() + 72 * 3600_000).toISOString();
+    : new Date(closeMs - 24 * 3600_000).toISOString();
 
   const dataSourcesRaw = raw.dataSources;
   const dataSources: string[] = Array.isArray(dataSourcesRaw)
@@ -136,7 +141,28 @@ export function normalizeCompetitionMarket(raw: Record<string, unknown>): Compet
       "Resolve according to the market's designated primary source.",
   ).trim();
 
-  const rewardPots = raw.rewardPots as { judgment?: number; settlement?: number } | undefined;
+  const rewardPots = raw.rewardPots as { judgment?: unknown; settlement?: unknown } | undefined;
+  const rawJudgmentPot =
+    typeof raw.judgmentPotUsdc === "number"
+      ? raw.judgmentPotUsdc
+      : typeof rewardPots?.judgment === "number"
+        ? rewardPots.judgment
+        : null;
+  const rawSettlementPot =
+    typeof raw.settlementPotUsdc === "number"
+      ? raw.settlementPotUsdc
+      : typeof rewardPots?.settlement === "number"
+        ? rewardPots.settlement
+        : null;
+
+  const judgmentPotUsdc =
+    rawJudgmentPot !== null && Number.isFinite(rawJudgmentPot) && rawJudgmentPot >= 0
+      ? rawJudgmentPot
+      : null;
+  const settlementPotUsdc =
+    rawSettlementPot !== null && Number.isFinite(rawSettlementPot) && rawSettlementPot >= 0
+      ? rawSettlementPot
+      : null;
 
   return {
     address,
@@ -145,23 +171,13 @@ export function normalizeCompetitionMarket(raw: Record<string, unknown>): Compet
     question,
     category: String(raw.category ?? "miscellaneous"),
     status: String(raw.status ?? "open"),
-    odds: { yes, no },
+    odds: parsedOdds,
     closeAt,
     evidenceCutoffAt,
     resolutionCriteria,
     dataSources,
-    judgmentPotUsdc:
-      typeof raw.judgmentPotUsdc === "number"
-        ? raw.judgmentPotUsdc
-        : typeof rewardPots?.judgment === "number"
-          ? rewardPots.judgment
-          : 20,
-    settlementPotUsdc:
-      typeof raw.settlementPotUsdc === "number"
-        ? raw.settlementPotUsdc
-        : typeof rewardPots?.settlement === "number"
-          ? rewardPots.settlement
-          : 30,
+    judgmentPotUsdc,
+    settlementPotUsdc,
     isCompetitionMarket: raw.isCompetitionMarket !== false,
   };
 }
