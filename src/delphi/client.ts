@@ -946,6 +946,25 @@ export class DelphiScoutClient {
         );
       }
     }
+    for (const f of files) {
+      if (f.contentType.toLowerCase().startsWith("text/")) {
+        const textBody =
+          typeof f.content === "string"
+            ? f.content
+            : new TextDecoder("utf-8").decode(f.content);
+        const attNeutrality = assertNeutralEvidenceNote(textBody);
+        if (!attNeutrality.safe) {
+          throw new DelphiApiError(
+            400,
+            "invalid_request",
+            `Blocked by pre-submit attachment neutrality sanitizer (${f.filename}): ${attNeutrality.violations.join(" | ")}`,
+            false,
+            null,
+            "files",
+          );
+        }
+      }
+    }
     if (links.length > 0) {
       const urlCheck = validateEvidenceUrls(links);
       if (!urlCheck.valid) {

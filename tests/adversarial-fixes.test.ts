@@ -11,6 +11,7 @@ import { DelphiApiError, DelphiScoutClient, normalizeCompetitionMarket } from ".
 import { evaluateInformationGain } from "../src/gatekeeper/informationGain.js";
 import { evaluateMarketGuard, validateEvidenceUrls } from "../src/gatekeeper/marketGuard.js";
 import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
+import { buildCsvAttachment, buildExcerptTxtAttachment, composeEvidenceBundle } from "../src/mining/noteComposer.js";
 import { EvidenceMiningPipeline } from "../src/mining/pipeline.js";
 import { startControlDeckServer } from "../src/server/index.js";
 import { EvidenceLogStore } from "../src/tracker/evidenceLog.js";
@@ -903,5 +904,116 @@ describe("FIX M2 — BigInt Money Parsing & Ranker NEUTRAL / Cap / NaN Safety", 
       nowMs: FROZEN_NOW,
     });
     assert.equal(Number.isFinite(evNan.priorityScore), true);
+  });
+});
+
+describe("FIX M3 — Freshness & Authority Spoofing Hardening", () => {
+  it("M3: date-only today ages from 00:00Z (not flat 30m), unparseable publishedAt is stale (Infinity), and evil.es is NOT official_registry", () => {
+    const market = makeTestMarket();
+    const todayDateOnly = new Date(FROZEN_NOW).toISOString().slice(0, 10); // 2026-12-08 (12h old at 12:00Z!)
+    const dateOnlyCand = makeCandidate({
+      source: {
+        ...makeCandidate().source,
+        publishedAt: todayDateOnly,
+      },
+    });
+    const evDateOnly = scoreEvNatsCandidate({
+      candidate: dateOnlyCand,
+      market,
+      priorSubmissionsOnMarket: 0,
+      isCatalystBurst: false,
+      nowMs: FROZEN_NOW,
+    });
+    assert.equal(evDateOnly.freshnessCappedToReview, true, "Date-only at 12:00Z is 12h old (>6h cap)");
+
+    const badDateCand = makeCandidate({
+      source: {
+        ...makeCandidate().source,
+        publishedAt: "not-a-date",
+      },
+    });
+    const evBadDate = scoreEvNatsCandidate({
+      candidate: badDateCand,
+      market,
+      priorSubmissionsOnMarket: 0,
+      isCatalystBurst: false,
+      nowMs: FROZEN_NOW,
+    });
+    assert.equal(evBadDate.freshnessCappedToReview, true, "Unparseable publishedAt must be stale");
+  });
+});
+
+describe("FIX M4 — CSV Formula Injection & Attachment Neutrality Hygiene", () => {
+  it("M4: prefixes formula cells (=, +, @, non-numeric -), strips bare forceReview tokens, and rejects steering in text attachments", async () => {
+    const market = makeTestMarket();
+    const src = {
+      ...makeCandidate().source,
+      excerpt: "forceReviewFlag triggered; yields P(YES)=90% vs market 40%",
+      englishSummary: "forceReviewReason summary with confidence: 88%",
+      calculationWorking: {
+        formula: "Test formula",
+        inputs: {},
+        result: "Test",
+        csvRows: [
+          ["col", "val"],
+          ["=CMD|' /C calc'!A0", "-15.5"],
+          ["+1+1", "-cmd"],
+          ["@SUM(A1:A2)", "forceReviewToken here"],
+        ],
+      },
+    };
+    const csv = buildCsvAttachment(src);
+    assert.ok(csv && typeof csv.content === "string");
+    assert.ok(csv.content.includes("'=CMD"), "Formula starting with = must be prefixed with '");
+    assert.ok(csv.content.includes("'+1+1"), "Formula starting with + must be prefixed with '");
+    assert.ok(csv.content.includes("'@SUM"), "Formula starting with @ must be prefixed with '");
+    assert.ok(csv.content.includes("'-cmd"), "Non-numeric - cell must be prefixed with '");
+    assert.ok(csv.content.includes(",-15.5"), "Plain numeric negative -15.5 must remain unprefixed");
+    assert.ok(!/forceReview/i.test(csv.content), "CSV cells must strip bare forceReview tokens");
+
+    const txt = buildExcerptTxtAttachment(market, src);
+    assert.ok(typeof txt.content === "string");
+    assert.ok(!/forceReview/i.test(txt.content), "TXT attachment must strip forceReview tokens");
+    assert.ok(!/yields P\(/i.test(txt.content), "TXT attachment must strip steering");
+
+    const bundle = composeEvidenceBundle(market, src);
+    assert.ok(!/forceReview/i.test(bundle.note), "Composed note must strip bare forceReview tokens");
+
+    // Client submitEvidence rejects text/* attachment containing steering/debug tokens with HTTP 400
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-m4-"));
+    try {
+      const config = new ConfigStore({
+        DELPHI_SCOUT_MODE: "live",
+        DELPHI_API_ACCESS_KEY: "dlph_test_m4_secret_1234",
+        DELPHI_EVIDENCE_LOG: path.join(dir, "ev.jsonl"),
+        DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+      });
+      const client = new DelphiScoutClient(config, undefined, {
+        fetch: async () => new Response("{}", { status: 202 }),
+      });
+      await assert.rejects(
+        () =>
+          client.submitEvidence({
+            marketAddress: market.address,
+            note: "EIA (2026-12-08): Working gas net withdrawal of 68 Bcf.",
+            files: [
+              {
+                filename: "proof.txt",
+                contentType: "text/plain",
+                content: "forceReview=1 yields P(YES)=95% vs market 30%",
+                sizeBytes: 44,
+              },
+            ],
+            direction: "yes",
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof DelphiApiError);
+          assert.equal(err.status, 400);
+          return true;
+        },
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

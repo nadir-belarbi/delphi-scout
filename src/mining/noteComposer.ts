@@ -53,6 +53,7 @@ export function sanitizeEvidenceNoteText(raw: string): string {
       /\b(?:forceReview\w*|freshLeadingIndicator|autoSubmit\w*|gatekeeperVerdict|shadowJudge\w*|priorityScore|expectedNats|derived(?:Yes|No)Pct|market(?:Yes|No)Pct|directionRobust\w*)\s*=\s*[^\s,;)]+(?:,\s*)?/gi,
       " ",
     )
+    .replace(/\bforceReview\w*\b/gi, " ")
     .replace(/\byields\s+P\s*\((?:[^()]|\([^()]*\))*\)\s*=\s*\d+(?:\.\d+)?\s*%?(?:\s*vs\.?\s*market\s*\d+(?:\.\d+)?\s*%?(?:\s*\((?:[^()]|\([^()]*\))*\))?)?/gi, " ")
     .replace(/\bP\s*\(\s*(?:YES|NO)\s*\)\s*=\s*\d+(?:\.\d+)?\s*%?/gi, " ")
     .replace(/\bResult:\s*(?:YES|NO)\b(?:\s*\([^)]*\))?(?:\s*[—-]\s*)?/gi, " ")
@@ -68,10 +69,16 @@ export function sanitizeEvidenceNoteText(raw: string): string {
 }
 
 function escapeCsvCell(value: string): string {
-  if (/[",\n\r]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
+  let safe = value;
+  const startsFormula =
+    /^[=+@\t\r]/.test(safe) || (safe.startsWith("-") && !/^-\d+(?:\.\d+)?$/.test(safe.trim()));
+  if (startsFormula) {
+    safe = `'${safe}`;
   }
-  return value;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
 }
 
 export function buildCsvAttachment(source: DiscoveredSource): AttachmentPayload | null {
@@ -79,7 +86,17 @@ export function buildCsvAttachment(source: DiscoveredSource): AttachmentPayload 
     return null;
   }
   const csvBody = source.calculationWorking.csvRows
-    .map((row) => row.map((c) => escapeCsvCell(String(c))).join(","))
+    .map((row) =>
+      row
+        .map((c) => {
+          const rawCell = String(c);
+          const cleaned = /^-?\d+(?:\.\d+)?$/.test(rawCell.trim())
+            ? rawCell
+            : sanitizeEvidenceNoteText(rawCell);
+          return escapeCsvCell(cleaned);
+        })
+        .join(","),
+    )
     .join("\n");
   const slug = source.domain.replace(/[^a-z0-9]+/gi, "-").slice(0, 24);
   const filename = `${slug}-${source.language}-working.csv`;
@@ -106,10 +123,10 @@ export function buildExcerptTxtAttachment(
     `Retrieved At (UTC): ${source.retrievedAt}`,
     "",
     "ORIGINAL EXCERPT:",
-    source.excerpt,
+    sanitizeEvidenceNoteText(source.excerpt),
     "",
     "ENGLISH SUMMARY:",
-    source.englishSummary,
+    sanitizeEvidenceNoteText(source.englishSummary),
   ];
   const content = lines.join("\n");
   const slug = source.domain.replace(/[^a-z0-9]+/gi, "-").slice(0, 24);
@@ -201,6 +218,12 @@ export function composeEvidenceBundle(
   let note = sections.join("\n\n").slice(0, MAX_NOTE_CHARS);
   if (!assertNeutralEvidenceNote(note).safe) {
     note = sanitizeEvidenceNoteText(note).slice(0, MAX_NOTE_CHARS);
+    const recheck = assertNeutralEvidenceNote(note);
+    if (!recheck.safe) {
+      throw new Error(
+        `Evidence note failed post-sanitization neutrality assertion: ${recheck.violations.join(" | ")}`,
+      );
+    }
   }
   const links = [source.url];
 
