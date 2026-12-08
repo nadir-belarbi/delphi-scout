@@ -1,7 +1,7 @@
 # AUDIT_HANDOFF.md — TriLingual Evidence Scout (`delphi-scout`)
 
 > **Purpose:** Independent second-AI adversarial security & competition-readiness handoff for **TriLingual Evidence Scout (`delphi-scout`)**, built for the **Gensyn Delphi Agent Arena: Evidence Mining** competition (Deadline: **Dec 11, 2026 17:00 UTC**).
-> **Audit Date:** `2026-12-08` · **Verification Gate:** `npm run verify` (`tsc --noEmit` across `src/`, `scripts/`, `tests/` + **96/96 passing tests** across 16 suites + `tsc` production build -> exit code `0`).
+> **Audit Date:** `2026-12-08` · **Verification Gate:** `npm run verify` (`tsc --noEmit` across `src/`, `scripts/`, `tests/` + **120/120 passing tests** across 30 suites + `tsc` production build -> exit code `0`). Full per-fix RED->GREEN remediation matrix: [`FIX_REPORT.md`](./FIX_REPORT.md).
 
 ---
 
@@ -10,7 +10,7 @@
 ```text
 [11 Official Primary-Source APIs]           [Scheduled Catalyst Calendar]
   WSV / NWS / Open-Meteo / BCB / EIA /        catalyst-calendar.json
-  USDM / Sejm / IETF / GitHub / Wiki /        (15m background / 5s burst)
+  USDM / Sejm / IETF / GitHub / Wiki /        (15m bg / polls 5s after burst cycle)
   OpenF1 -> Jolpica-F1 / Lichess PGN                     │
                 │                                        ▼
                 ▼                           [CatalystClockAutopilot]
@@ -35,11 +35,12 @@
     - Auto-submit allowlist + 2nd-shot >=5pp same-direction catalyst lock
                 │
                 ▼
-  [Pre-Dispatch Hard Locks — Cannot Be Bypassed]
-    - assertNeutralEvidenceNote() (src/mining/noteComposer.ts)
-    - validateEvidenceUrls()      (src/gatekeeper/marketGuard.ts — blocks bare URLs)
-    - evaluateMarketGuard()       (<=3/market, stance lock, claim dedup)
+  [Pre-Dispatch Hard Locks (Defense-in-Depth)]
+    - assertNeutralEvidenceNote() (src/mining/noteComposer.ts — notes + text/* attachments)
+    - validateEvidenceUrls()      (src/gatekeeper/marketGuard.ts — scheme/private-IP/bare-URL)
+    - evaluateMarketGuard()       (<=3/market, fail-closed stance lock, claim dedup)
     - Fail-closed live preflight  (HTTP 503 if entry-state/limits/submissions fail)
+    - Strict forceOverride allowlist (live mode: off-topic/low-relevance only)
     - Deterministic Idempotency-Key + atomic 4xx dead-letter ledger
                 │
                 ▼
@@ -50,7 +51,7 @@
 **Trust Boundaries:**
 1. **Untrusted External Feeds -> Adapters:** Every external HTTP response is treated as untrusted (strict `AbortSignal.timeout`, JSON parse `try/catch`, finite numeric bounds, exact season/year filtering such as `season === "2026"` in Jolpica-F1, PII email stripping in IETF).
 2. **Untrusted LLM Output -> Shadow Judge:** Strict JSON schema validator rejects non-JSON/null-coerced/out-of-range fields, trips 30-min per-provider circuit breakers, and fails closed to `REVIEW` (never auto-submits on LLM outage or disagreement).
-3. **Local Web UI (`127.0.0.1:4310`) -> Server API:** Mutating `/api/*` endpoints require `Content-Type: application/json`, reject non-object JSON bodies and invalid enum values (`mode`, `direction`, `language`, `area`), fail closed (`HTTP 503`) in live mode on preflight RPC errors, serve static assets only if `statSync(safeTarget).isFile()` inside `PUBLIC_DIR`, and escape dynamic strings via `escapeHtml()` with `https?://` scheme validation.
+3. **Local Web UI (`127.0.0.1:4310`) -> Server API:** Rejects forged `Host` and cross-origin `Origin` headers with `HTTP 403` (DNS rebinding guard); mutating `/api/*` endpoints require `Content-Type: application/json`, enforce `413` body-size caps, reject non-object JSON bodies and invalid enum/numeric inputs, block `/api/demo/reset` (`409`) in live mode, cap `/api/markets` `entry-state` fan-out concurrency to `4`, fail closed (`HTTP 503`) in live mode on preflight RPC errors, reject encoded/backslash/null-byte static traversal, and escape dynamic strings via `escapeHtml()` with `https?://` scheme validation.
 4. **Secrets Boundary:** `.env` and `logs/*` are git-ignored; zero private keys or mnemonics are used (Mainnet API key only); `sanitizeFindingText()` redacts `Bearer`, `dlph_`, `gsk_`, `tvly-`, `github_pat_`, `AIza`, `AQ.`, `sk-`, and 64-hex keys before writing telemetry or surfacing `DelphiApiError`.
 
 ---
@@ -91,7 +92,8 @@
 | `src/telemetry/sdkFindingsLogger.ts` | Expanded secret redaction regexes to cover `gsk_`, `tvly-`, `github_pat_`, `AIza`, and `AQ.` tokens. |
 | `public/app.js` | Escaped `attachments[0].filename`, `bounty.state`, and `language` with `escapeHtml()`; validated `https?://` scheme on Terms link; wrapped `#btn-reset-demo` and refresh handlers with error handling; updated burst UI copy from `10s` to `5s`. |
 | `tsconfig.typecheck.json` | Included `tests/**/*` in strict `tsc --noEmit` so test-file type errors can never slip past `npm run verify`. |
-| `tests/security-audit.test.ts` & `tests/pre-burst-fixes.test.ts` | Added 15 regression tests covering all Phase 1–2 security, fail-closed, 5s burst, fast-Groq, Go short-circuit, Eurostat disable, and Jolpica fallback paths; fixed constructor signatures and temp-dir cleanup. |
+| `tests/security-audit.test.ts`, `tests/pre-burst-fixes.test.ts` & `tests/adversarial-fixes.test.ts` | Added 39 regression tests (24 in `adversarial-fixes.test.ts` covering H1–H7, M1–M10, OpenF1 fallback, D2–D6, T1–T6 + 15 in Phase 1–2 & pre-burst suites); isolated all test log/state stores into temp dirs (`logs/` untouched during `npm test`). |
+| `src/util/money.ts` & `src/gatekeeper/shadowJudge.ts` | Added BigInt USDC base-unit parser (`baseUnitsToUsdc`); hardened Shadow Judge with fail-closed no-LLM fast-burst (`SKIPPED_NO_LLM`), separated `fastTrackApproved` vs `dualAiUnanimous`, removed dead `gemini-3.1-flash-lite-preview`, env-overridable `GROQ_MODELS`/`GEMINI_MODELS`, HTTP 404 circuit breaker, `<=5pp` shift consistency validation, and `disableEnvFallback` for demo/tests. |
 | Root cleanup & Docs | Deleted untracked/staged scratch files (`You are working on \`delphi-scout\` (.txt`, `debug-bundle.txt`); replaced real masked key preview in `README.md` with dummy placeholder (`dlph***9a1b`); aligned `README.md`, `DORAHACKS_SUBMISSION.md`, `docs/FEEDBACK-BOUNTY-REPORT.md`, and `.env.example` with exact verified line numbers and live Mainnet stats. |
 
 ---
@@ -115,7 +117,8 @@
   ✔ evidenceCardToDiscoveredSource preserves stats.publishedIso so scheduled releases (BCB/USDM) are not falsely aged from survey date
   ✔ ConfigStore.update refuses clearing apiKey while in live mode
   ✔ submitCandidate fails closed (503) in live mode when preflight getEntryState throws
-ℹ tests 96 | suites 16 | pass 96 | fail 0 | skipped 0 | duration_ms 1842.39
+ℹ tests 120 | suites 30 | pass 120 | fail 0 | skipped 0 | duration_ms ~1600
+# Verified twice (`npm run verify` x2), under `TZ=Asia/Tokyo`, and with `logs_unchanged=True`
 
 > tsc -p tsconfig.json                       # clean dist/ build -> 0 errors
 ```
@@ -123,10 +126,11 @@
 ### B. Zero-Key Demo Mode Dry-Run (`npm run dry-run -- --demo`, Exit Code `0`)
 ```text
 === DELPHI EVIDENCE SCOUT — ZERO LIVE SPEND DRY-RUN ===
-Mode: Demo Mode (Zero-Key Dry-Run) | Live Submissions Sent: 0 | Wallet Valid: YES
-Markets Scanned: 6 | Candidates Discovered: 12 | Eligible: 10 | Guard-Blocked: 0
+Mode: Demo Mode (Zero-Key Dry-Run) | Live Submissions Sent: 0 | Wallet Valid: NO (DoraHacks wallet unset)
+Markets Scanned: 6 | Candidates Discovered: 12 | Eligible: 6 | Guard-Blocked: 0
 Current Diversity:   2/3 distinct markets (2/10 judged)
-Projected Diversity: 5/3 distinct markets (12/10 judged) | Target >=3 Markets: PASS (Remaining Needed: 0)
+Projected Diversity (SIMULATED, not evidence): 5/3 distinct markets (8/10 judged) | Target >=3 Markets: PASS (Remaining Needed: 0)
+Wallet Binding Warning: DoraHacks wallet not provided (set DORAHACKS_WALLET_ADDRESS to verify wallet binding).
 ```
 
 ### C. Live Mainnet Autopilot Dry-Run (`node dist/cli.js autopilot --dry --live`, Exit Code `0`)
@@ -158,11 +162,10 @@ GET /api/feedback -> HTTP 200 (14 bytes)
 ## 5. Known Limitations & Remaining Risks (Honest Attack Surface for Rival AI Auditor)
 
 1. **`below_minimum` Judgment Payouts on Live Mainnet:** All 4 live accepted submissions currently have `bounty.amount = "0"` and `settlementUpTo = "0"` (`zeroPayReason: "below_minimum"`). Delphi does not expose the exact minimum forecaster-delta floor in `/v1/markets/{market}/entry-state`, so capturing non-zero `USDC.e` payouts depends on being first inside scheduled release bursts (`EIA Thu Dec 10 15:30Z`, `FIDE Games 12–14`, `NWS 00Z/12Z`).
-2. **Stale `inferredDirection` Fallback Regex:** `src/delphi/client.ts:940`, `src/gatekeeper/marketGuard.ts:168`, and `src/gatekeeper/informationGain.ts:248` still look for legacy phrasing `/bearing toward the (YES threshold|NO outcome)/i` when `input.direction` is omitted and no local log entry matches (mitigated in all primary flows because `input.direction` is passed explicitly and persisted to `logs/evidence-log.jsonl`).
-3. **OpenF1 Fallback Trigger Scope:** `openf1AbuDhabi.ts` triggers the Jolpica-F1 fallback on HTTP `401`/`403` (live-session gate), not on `429`/`5xx`/network timeout; if OpenF1 suffers a hard `500` outage during a future race, the fallback would not fire.
-4. **Local Control Deck Auth Model:** The Control Deck binds strictly to `127.0.0.1` with no bearer auth because it is a local-only operator console; operators MUST NOT expose `HOST=0.0.0.0` to untrusted networks.
-5. **Remaining Non-Critical Silent `catch` Blocks:** Telemetry/cache/file-load helpers (`logs/*.json` read resilience, non-critical `listFeedback()` returning `[]` on network error, and `scoutMarket()` preview-mode reads) still swallow non-fatal read errors to keep the dashboard responsive; all **live submission dispatch paths** (`submitCandidate()`, manual `POST /api/submit`, and live `CatalystClockAutopilot` cycles) now fail closed.
-6. **Git History Cleanup Before Public Push:** Commit `f71f2da` originally committed `debug-bundle.txt` and `You are working on \`delphi-scout\` (.txt` (scanned: zero live API keys or private keys inside, only source-code regexes and prompt text). Both are deleted in the current working tree/index; if a pristine public git history is desired, squash commits before pushing to GitHub.
+2. **Burst Polling Latency Is Cycle-Dependent:** During burst windows, `CatalystClockAutopilot` schedules the next poll `5s` *after* the previous cycle finishes (cycle time varies with network latency and number of active burst markets — it is not a hard fixed 5s wall-clock tick).
+3. **Local Control Deck Auth Model:** The Control Deck binds strictly to `127.0.0.1` and enforces `Host` + `Origin` localhost checks (`HTTP 403` on DNS rebinding / cross-origin), with no bearer auth because it is a local-only operator console; operators MUST NOT expose `HOST=0.0.0.0` to untrusted networks.
+4. **Remaining Non-Critical Silent `catch` Blocks & Adjacent Observations:** Telemetry/cache/file-load helpers (`logs/*.json` read resilience, non-critical `listFeedback()` returning `[]` on network error, and `scoutMarket()` preview-mode reads) still swallow non-fatal read errors to keep the dashboard responsive; all **live submission dispatch paths** (`submitCandidate()`, manual `POST /api/submit`, and live `CatalystClockAutopilot` cycles) fail closed. See [`FIX_REPORT.md`](./FIX_REPORT.md) Section 3 for minor adjacent observations (`evidenceLog.ts:104`, `crowdingGate.ts:16`).
+5. **Git History Cleanup Before Public Push:** Earlier commits (`f71f2da`) included untracked scratch text files (zero real secrets inside, subsequently deleted). If a pristine public git history is desired, review before pushing to GitHub.
 
 ---
 
@@ -170,15 +173,15 @@ GET /api/feedback -> HTTP 200 (14 bytes)
 
 Upload these **12 files** to your second AI auditor for a deep line-by-line attack:
 
-1. `src/delphi/client.ts` — Live OpenAPI 3.1.0 client, market normalization, retry/backoff, and pre-dispatch guards.
-2. `src/autopilot/catalystClock.ts` — 5s burst scheduler, Strike Shield auto-pause, dead-letter ledger, and live submission loop.
-3. `src/mining/pipeline.ts` — Full candidate pipeline, fail-closed `submitCandidate()`, and verdict attribution.
-4. `src/gatekeeper/informationGain.ts` — 7-check deterministic Gatekeeper (anti-manipulation, secret/PII linter, dedup, anti-hedge).
-5. `src/gatekeeper/marketGuard.ts` — `<=3/market` cap, stance lock, bare-URL blocker, and diversity calculator.
-6. `src/gatekeeper/shadowJudge.ts` — Fast-burst single-model Groq judge (`>=5pp`), Dual-AI consensus judge, and circuit breakers.
-7. `src/autopilot/ranker.ts` — Real-nats KL log-score EV ranker and auto-submit allowlist policy.
-8. `src/mining/noteComposer.ts` — Neutral factual note composer and `assertNeutralEvidenceNote()` hard sanitizer.
-9. `src/server/apiRoutes.ts` — Control Deck HTTP API routes, input validation, and fail-closed live preflight.
-10. `src/adapters/openf1AbuDhabi.ts` — OpenF1 + Jolpica-F1 HTTP 401 fallback adapter (2026 season fail-closed).
-11. `src/adapters/types.ts` — Atomic `AdapterStateStore` and `publishedIso` freshness preservation.
-12. `tests/security-audit.test.ts` — Phase 1–2 security, fail-closed, and input-validation regression suite.
+1. `src/delphi/client.ts` (`L88` `normalizeCompetitionMarket`, `L190` `DelphiScoutClient`, `L891` `submitEvidence`) — Live OpenAPI 3.1.0 client, strict odds/date normalization, retry/backoff, and pre-dispatch guards.
+2. `src/autopilot/catalystClock.ts` (`L368` `CatalystClockAutopilot`) — Burst scheduler (polls 5s after each completed burst cycle), Strike Shield auto-pause, retryable-4xx ledger, and live submission loop.
+3. `src/mining/pipeline.ts` (`L104` `EvidenceMiningPipeline`, `L766` `submitCandidate`) — Full candidate pipeline, fail-closed `submitCandidate()`, strict hostname attribution, and live autoSubmit eligibility lock.
+4. `src/gatekeeper/informationGain.ts` (`L266` `evaluateInformationGain`) — 7-check deterministic Gatekeeper (anti-manipulation, expanded secret/PII linter, numeric-preserving dedup, fail-closed anti-hedge).
+5. `src/gatekeeper/marketGuard.ts` (`L100` `validateEvidenceUrls`, `L312` `evaluateMarketGuard`, `L587` `runDryRunCoverageCycle`) — `<=3/market` cap, fail-closed stance lock, scheme/private-IP/bare-URL blocker, and autopilot-aligned dry-run.
+6. `src/gatekeeper/shadowJudge.ts` (`L227` `validateShadowJudgeJson`, `L485` `runShadowJudge`, `L961` `runFastBurstShadowJudge`) — Fast-burst single-model Groq judge (`>=5pp`, fail-closed without LLM key), env-overridable models, 404/429 circuit breakers, and shift consistency check.
+7. `src/autopilot/ranker.ts` (`L120` `scoreEvNatsCandidate`, `L299` `isAutopilotEligibleCandidate`, `L349` `computeCycleSubmissionBudget`) — Damped KL log-score EV ranker, BigInt pot weighting, `NEUTRAL` settlement=0, and auto-submit allowlist.
+8. `src/mining/noteComposer.ts` (`L32` `assertNeutralEvidenceNote`, `L151` `composeEvidenceBundle`) — Neutral factual note composer, CSV formula-injection neutralization, and hard sanitizer.
+9. `src/server/apiRoutes.ts` (`L66` `validateLocalHostAndOrigin`, `L88` `handleApiRoute`) — Control Deck HTTP API routes, DNS rebinding `403` guard, `413` body cap, bounded entry-state fan-out, and fail-closed live preflight.
+10. `src/adapters/openf1AbuDhabi.ts` (`L269` `openf1AbuDhabiAdapter`) — OpenF1 + Jolpica-F1 fallback on 401/403/429/5xx/timeout/empty positions (2026 season fail-closed).
+11. `src/util/money.ts` (`L5` `baseUnitsToUsdc`) & `src/adapters/types.ts` — BigInt USDC base-unit conversion, atomic `AdapterStateStore`, and `publishedIso` freshness preservation.
+12. `tests/adversarial-fixes.test.ts` & `tests/security-audit.test.ts` — Complete H1–H7, M1–M10, D2–D6, T1–T6, and Phase 1–2 security regression suites.
