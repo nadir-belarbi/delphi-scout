@@ -142,6 +142,7 @@ export interface MarketGuardInput {
   entryState?: EntryState | null;
   limits?: EvidenceLimits | null;
   isFreshOfficialUpdate?: boolean;
+  skipClaimDedup?: boolean;
 }
 
 export interface MarketGuardDecision {
@@ -323,53 +324,55 @@ export function evaluateMarketGuard(input: MarketGuardInput): MarketGuardDecisio
     );
   }
 
-  // Claim / URL deduplication
+  // Claim / URL deduplication (skipped ONLY for confirmed idempotent replays; cap & stance ALWAYS run)
   const candidateLinks = new Set(input.links.map((l) => normalizeUrl(l)).filter(Boolean));
   const trimmedNote = input.note.trim();
   let dupReason: string | null = null;
 
-  for (const sub of remoteMarketSubs) {
-    if (!input.isFreshOfficialUpdate) {
-      for (const prevLink of sub.links ?? []) {
-        if (candidateLinks.has(normalizeUrl(prevLink))) {
-          dupReason = `Duplicate source URL already submitted on market (${prevLink}).`;
-          break;
-        }
-      }
-      if (dupReason) break;
-    }
-    if (sub.note && trimmedNote) {
-      const exactMatch = sub.note.trim() === trimmedNote;
-      const highOverlap =
-        !input.isFreshOfficialUpdate &&
-        !isRejectedSubmission(sub, addrLower) &&
-        computeTokenOverlap(trimmedNote, sub.note) >= 0.65;
-      if (exactMatch || highOverlap) {
-        dupReason = `Duplicate claim overlap with existing submission ${sub.id}.`;
-        break;
-      }
-    }
-  }
-
-  if (!dupReason) {
-    for (const entry of localMarketSubmits) {
+  if (!input.skipClaimDedup) {
+    for (const sub of remoteMarketSubs) {
       if (!input.isFreshOfficialUpdate) {
-        for (const prevLink of entry.links ?? []) {
+        for (const prevLink of sub.links ?? []) {
           if (candidateLinks.has(normalizeUrl(prevLink))) {
-            dupReason = `Duplicate source URL already logged locally (${prevLink}).`;
+            dupReason = `Duplicate source URL already submitted on market (${prevLink}).`;
             break;
           }
         }
         if (dupReason) break;
       }
-      const prevText = (entry.note ?? entry.claim ?? "").trim();
-      if (prevText && trimmedNote) {
-        const exactMatch = prevText === trimmedNote;
+      if (sub.note && trimmedNote) {
+        const exactMatch = sub.note.trim() === trimmedNote;
         const highOverlap =
-          !input.isFreshOfficialUpdate && computeTokenOverlap(trimmedNote, prevText) >= 0.65;
+          !input.isFreshOfficialUpdate &&
+          !isRejectedSubmission(sub, addrLower) &&
+          computeTokenOverlap(trimmedNote, sub.note) >= 0.65;
         if (exactMatch || highOverlap) {
-          dupReason = `Duplicate claim overlap with local submission log.`;
+          dupReason = `Duplicate claim overlap with existing submission ${sub.id}.`;
           break;
+        }
+      }
+    }
+
+    if (!dupReason) {
+      for (const entry of localMarketSubmits) {
+        if (!input.isFreshOfficialUpdate) {
+          for (const prevLink of entry.links ?? []) {
+            if (candidateLinks.has(normalizeUrl(prevLink))) {
+              dupReason = `Duplicate source URL already logged locally (${prevLink}).`;
+              break;
+            }
+          }
+          if (dupReason) break;
+        }
+        const prevText = (entry.note ?? entry.claim ?? "").trim();
+        if (prevText && trimmedNote) {
+          const exactMatch = prevText === trimmedNote;
+          const highOverlap =
+            !input.isFreshOfficialUpdate && computeTokenOverlap(trimmedNote, prevText) >= 0.65;
+          if (exactMatch || highOverlap) {
+            dupReason = `Duplicate claim overlap with local submission log.`;
+            break;
+          }
         }
       }
     }

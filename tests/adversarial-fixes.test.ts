@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import { isAutopilotEligibleCandidate, scoreEvNatsCandidate } from "../src/autopilot/ranker.js";
 import { CatalystClockAutopilot, FailedSubmitLedger } from "../src/autopilot/catalystClock.js";
 import { ConfigStore } from "../src/config.js";
-import { DelphiScoutClient } from "../src/delphi/client.js";
+import { DelphiApiError, DelphiScoutClient } from "../src/delphi/client.js";
 import { evaluateInformationGain } from "../src/gatekeeper/informationGain.js";
 import { evaluateMarketGuard } from "../src/gatekeeper/marketGuard.js";
 import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
@@ -613,5 +613,96 @@ describe("FIX H4 — Unknown Prior Stance Fails Closed Across Guard, Gatekeeper 
     });
     assert.equal(oppGuard.allowed, false);
     assert.ok(oppGuard.violations.includes("STANCE_CONFLICT"));
+  });
+});
+
+describe("FIX H5 — Idempotency Replay Guard & Live marketAddress Validation", () => {
+  it("H5: rejects empty/garbage marketAddress in live mode and never skips cap/stance check for claim-only or replayed keys", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h5-"));
+    try {
+      const market = makeTestMarket();
+      const evLogPath = path.join(dir, "ev.jsonl");
+      // Pre-populate disk log with 3 submitted entries (cap reached) PLUS a claim-only entry for our idempotencyKey
+      const key = "idem-claim-only-123";
+      const lines = [
+        JSON.stringify({
+          at: new Date(FROZEN_NOW - 10_000).toISOString(),
+          kind: "claim",
+          mode: "live",
+          agentId: "scout",
+          marketAddress: market.address,
+          direction: "yes",
+          idempotencyKey: key,
+        }),
+        ...[1, 2, 3].map((n) =>
+          JSON.stringify({
+            at: new Date(FROZEN_NOW - n * 60_000).toISOString(),
+            kind: "submit",
+            mode: "live",
+            agentId: "scout",
+            marketAddress: market.address,
+            direction: "yes",
+            note: `Distinct prior evidence #${n} with unique number ${n * 100}.`,
+            links: [`https://ir.eia.gov/ngs/ngs.html?date=2026-12-0${n}`],
+            id: `prior-sub-${n}`,
+          }),
+        ),
+      ];
+      fs.writeFileSync(evLogPath, `${lines.join("\n")}\n`, "utf8");
+
+      const config = new ConfigStore({
+        DELPHI_SCOUT_MODE: "live",
+        DELPHI_API_ACCESS_KEY: "dlph_test_h5_secret_1234",
+        DELPHI_EVIDENCE_LOG: evLogPath,
+        DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+      });
+
+      let fetchCalled = false;
+      const mockFetch: typeof fetch = async () => {
+        fetchCalled = true;
+        return new Response("{}", { status: 202 });
+      };
+
+      const client = new DelphiScoutClient(config, undefined, { fetch: mockFetch });
+
+      // 1. Empty / garbage marketAddress in live mode -> 400 invalid_request (never reaches fetch)
+      await assert.rejects(
+        () =>
+          client.submitEvidence({
+            marketAddress: "not-an-evm-address",
+            note: "EIA (2026-12-08): Valid factual note.",
+            links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+            direction: "yes",
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof DelphiApiError);
+          assert.equal(err.status, 400);
+          assert.equal(err.field, "marketAddress");
+          return true;
+        },
+      );
+      assert.equal(fetchCalled, false);
+
+      // 2. Claim-only key hydrated from disk MUST NOT skip cap check!
+      await assert.rejects(
+        () =>
+          client.submitEvidence({
+            marketAddress: market.address,
+            note: "EIA (2026-12-08): 4th submission attempting cap bypass via claim-only key.",
+            links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+            direction: "yes",
+            idempotencyKey: key,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof DelphiApiError);
+          assert.equal(err.status, 429);
+          assert.equal(err.code, "cap_reached");
+          return true;
+        },
+      );
+      assert.equal(fetchCalled, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

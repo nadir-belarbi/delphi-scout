@@ -221,7 +221,7 @@ export class DelphiScoutClient {
           const parsed = JSON.parse(line) as EvidenceLogEntry;
           if (parsed && typeof parsed.marketAddress === "string") {
             this.pushCachedLocalLog(parsed);
-            if (parsed.idempotencyKey) {
+            if (parsed.kind === "submit" && parsed.id && parsed.idempotencyKey) {
               this.rememberIdempotencyKey(parsed.idempotencyKey);
             }
           }
@@ -871,6 +871,16 @@ export class DelphiScoutClient {
    */
   async submitEvidence(input: SubmitEvidenceInput): Promise<EvidenceResult<Submission>> {
     const cfg = this.config.getInternal();
+    if (!this.isDemo() && !/^0x[0-9a-fA-F]{40}$/.test((input.marketAddress ?? "").trim())) {
+      throw new DelphiApiError(
+        400,
+        "invalid_request",
+        "marketAddress must be a 0x EVM address.",
+        false,
+        null,
+        "marketAddress",
+      );
+    }
     const note = (input.note ?? "").trim();
     const links = (input.links ?? []).map((l) => l.trim()).filter(Boolean);
     const files = input.files ?? [];
@@ -944,7 +954,8 @@ export class DelphiScoutClient {
           ? "no"
           : "neutral");
 
-    if (input.marketAddress && !this.seenIdempotencyKeys.has(idempotencyKey)) {
+    if (input.marketAddress) {
+      const isIdempotentReplay = this.seenIdempotencyKeys.has(idempotencyKey);
       const existingSubmissions = this.isDemo()
         ? this.simulator.listSubmissions({ limit: 100 }).data.items
         : Array.from(this.cachedSubmissions.values());
@@ -967,6 +978,7 @@ export class DelphiScoutClient {
         entryState: this.cachedEntryStates.get(input.marketAddress.toLowerCase()) ?? null,
         limits: this.cachedLimits,
         isFreshOfficialUpdate: input.isFreshOfficialUpdate,
+        skipClaimDedup: isIdempotentReplay,
       });
 
       if (!guard.allowed) {
