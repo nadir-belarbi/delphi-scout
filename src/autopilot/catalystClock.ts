@@ -190,12 +190,17 @@ export class FailedSubmitLedger {
 
     const key = FailedSubmitLedger.makeKey(params.marketAddress, params.payloadHash);
     const prev = this.records.get(key);
-    const is4xx = params.statusCode !== null && params.statusCode >= 400 && params.statusCode < 500;
+    const RETRYABLE_4XX = new Set([401, 403, 408, 409, 425]);
+    const isDeadLetter4xx =
+      params.statusCode !== null &&
+      params.statusCode >= 400 &&
+      params.statusCode < 500 &&
+      !RETRYABLE_4XX.has(params.statusCode);
     const attemptCount = (prev?.attemptCount ?? 0) + 1;
 
     let status: FailedSubmitRecord["status"];
     let cooldownUntil: string | null = null;
-    if (is4xx) {
+    if (isDeadLetter4xx) {
       status = "dead";
     } else if (attemptCount >= 2) {
       status = "cooldown";
@@ -609,6 +614,37 @@ export class CatalystClockAutopilot {
     if (!keepAlive) this.timer.unref?.();
   }
 
+  computeHourlyResetWakeDelayMs(params: {
+    hourEndsAt?: string | null;
+    submitsLeftThisHour: number;
+    nowMs?: number;
+  }): number | null {
+    const nowMs = params.nowMs ?? Date.now();
+    const resetMs = params.hourEndsAt ? Date.parse(params.hourEndsAt) : Number.NaN;
+    let wakeDelayMs =
+      Number.isFinite(resetMs) && resetMs > nowMs
+        ? Math.min(65 * 60_000, resetMs - nowMs + 20_000)
+        : null;
+
+    if (params.submitsLeftThisHour > 0) {
+      const upcoming = this.getUpcomingCatalysts(nowMs);
+      const activeBurst = upcoming.find((u) => u.inBurstNow);
+      if (activeBurst) {
+        return Math.max(5_000, this.burstPollSeconds * 1000);
+      }
+      if (upcoming[0]) {
+        const msUntilBurstStart = Date.parse(upcoming[0].burstStartsAtUtc) - nowMs;
+        if (Number.isFinite(msUntilBurstStart) && msUntilBurstStart > 0) {
+          const burstWake = Math.max(5_000, msUntilBurstStart);
+          if (wakeDelayMs === null || burstWake < wakeDelayMs) {
+            wakeDelayMs = burstWake;
+          }
+        }
+      }
+    }
+    return wakeDelayMs;
+  }
+
   private async executeAndReschedule(keepAlive?: boolean): Promise<void> {
     let retryAfterSeconds: number | undefined;
     const summary = await this.runCycle({
@@ -627,9 +663,13 @@ export class CatalystClockAutopilot {
     if (summary.outcome === "WAITING_HOURLY_RESET") {
       try {
         const limits = (await this.client.getLimits()).data;
-        const resetMs = limits.hourEndsAt ? Date.parse(limits.hourEndsAt) : NaN;
-        if (Number.isFinite(resetMs) && resetMs > Date.now()) {
-          this.scheduleNext(Math.min(65 * 60_000, resetMs - Date.now() + 20_000), keepAlive);
+        const wakeDelayMs = this.computeHourlyResetWakeDelayMs({
+          hourEndsAt: limits.hourEndsAt,
+          submitsLeftThisHour: limits.submitsLeftThisHour,
+          nowMs: Date.now(),
+        });
+        if (wakeDelayMs !== null) {
+          this.scheduleNext(wakeDelayMs, keepAlive);
           return;
         }
       } catch {
@@ -1104,14 +1144,20 @@ export class CatalystClockAutopilot {
             opts?.onRateLimit?.(err.retryAfterSeconds);
           }
           const errMsg = err instanceof Error ? err.message : String(err);
-          this.failedSubmitLedger.recordFailure({
-            marketAddress: item.market.address,
-            payloadHash,
-            idempotencyKey,
-            statusCode,
-            errorMessage: errMsg,
-            nowMs,
-          });
+          const isLocalPreflightBlock =
+            /^(Fail-closed preflight|Blocked by Information-Gain|Safety-critical|Already submitted)/i.test(
+              errMsg,
+            );
+          if (!isLocalPreflightBlock) {
+            this.failedSubmitLedger.recordFailure({
+              marketAddress: item.market.address,
+              payloadHash,
+              idempotencyKey,
+              statusCode,
+              errorMessage: errMsg,
+              nowMs,
+            });
+          }
           picks.push(toPick(item, "failed", undefined, errMsg));
         }
       }

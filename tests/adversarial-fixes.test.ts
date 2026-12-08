@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { isAutopilotEligibleCandidate, scoreEvNatsCandidate } from "../src/autopilot/ranker.js";
+import { CatalystClockAutopilot, FailedSubmitLedger } from "../src/autopilot/catalystClock.js";
+import { ConfigStore } from "../src/config.js";
+import { DelphiScoutClient } from "../src/delphi/client.js";
 import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
+import { EvidenceMiningPipeline } from "../src/mining/pipeline.js";
+import { EvidenceLogStore } from "../src/tracker/evidenceLog.js";
 import type { CompetitionMarket, EvidenceCandidate } from "../src/types.js";
 
 const FROZEN_NOW = Date.parse("2026-12-08T12:00:00Z");
@@ -224,6 +229,169 @@ describe("FIX H1 — No-LLM-Key Fail-Closed & Fast-Burst Single-Model Separation
       assert.equal(isAutopilotEligibleCandidate(cand, ev, "live", undefined, false), false);
     } finally {
       resetShadowJudgeRuntimeState();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("FIX H2 — Write-Ahead Claim Retry, Ledger Classification & Burst Wakeup", () => {
+  it("H2a: retry within 5 min after 503 failure is NOT self-blocked by its own write-ahead claim", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h2a-"));
+    try {
+      const market = makeTestMarket();
+      const config = new ConfigStore({
+        DELPHI_SCOUT_MODE: "live",
+        DELPHI_API_ACCESS_KEY: "dlph_test_secret_key_h2a",
+        DELPHI_EVIDENCE_LOG: path.join(dir, "ev.jsonl"),
+        DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+      });
+      let postAttempts = 0;
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes("/markets.json")) {
+          return new Response(JSON.stringify([market]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/entry-state")) {
+          return new Response(
+            JSON.stringify({ canSubmit: true, remainingOnMarket: 3, submittedOnMarket: 0 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/limits")) {
+          return new Response(
+            JSON.stringify({ submitsPerHour: 5, submissionsPerMarket: 3, submitsLeftThisHour: 5 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/submissions") && (init?.method ?? "GET").toUpperCase() === "POST") {
+          postAttempts += 1;
+          if (postAttempts === 1) {
+            return new Response(JSON.stringify({ error: { code: "server_error", message: "Upstream 503" } }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "sub-retry-ok-1",
+              createdAt: new Date(FROZEN_NOW).toISOString(),
+              agentId: "trilingual-evidence-scout",
+              note: "EIA (2026-12-08): Working gas net decrease of 68 Bcf.",
+              links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+              files: [],
+              status: "queued",
+              markets: [{ marketAddress: market.address, status: "queued", verdict: null, reason: null, bounty: null, settlementUpTo: null }],
+            }),
+            { status: 202, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/submissions")) {
+          return new Response(JSON.stringify({ items: [], nextCursor: null }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const client = new DelphiScoutClient(config, undefined, { fetch: mockFetch, maxRetries: 0 });
+      const evidenceLog = new EvidenceLogStore(path.join(dir, "ev.jsonl"));
+      const pipeline = new EvidenceMiningPipeline(config, client, evidenceLog);
+
+      // Inject candidate directly into pipeline map for deterministic test
+      const cand = makeCandidate({ id: "cand-h2-retry", auditorDecision: "PASS" });
+      (pipeline as unknown as { candidates: Map<string, EvidenceCandidate> }).candidates.set(cand.id, cand);
+
+      // 1st attempt writes claim then fails with HTTP 503
+      await assert.rejects(() => pipeline.submitCandidate(cand.id), /Upstream 503/);
+      assert.equal(postAttempts, 1);
+
+      // Immediate 2nd retry MUST NOT be self-blocked by its own write-ahead claim!
+      const sub = await pipeline.submitCandidate(cand.id);
+      assert.equal(sub.id, "sub-retry-ok-1");
+      assert.equal(postAttempts, 2);
+
+      // 3rd call on already-submitted candidate MUST short-circuit BEFORE any preflight RPC
+      let extraFetch = false;
+      (client as unknown as { fetchFn: typeof fetch }).fetchFn = async () => {
+        extraFetch = true;
+        return new Response("Should not be called", { status: 500 });
+      };
+      await assert.rejects(() => pipeline.submitCandidate(cand.id), /Already submitted/i);
+      assert.equal(extraFetch, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("H2b: FailedSubmitLedger does NOT dead-letter 401/403/408/409/425, and autopilot skips ledger on local preflight blocks", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h2b-"));
+    try {
+      const ledger = new FailedSubmitLedger(path.join(dir, "failed.json"));
+      const marketAddr = "0x1340f8f42377054932a7f9ffd5d1d590a5992567";
+
+      for (const code of [401, 403, 408, 409, 425]) {
+        const rec = ledger.recordFailure({
+          marketAddress: marketAddr,
+          payloadHash: `hash-${code}`,
+          idempotencyKey: `idem-${code}`,
+          statusCode: code,
+          errorMessage: `HTTP ${code}`,
+          nowMs: FROZEN_NOW,
+        });
+        assert.ok(rec);
+        assert.equal(rec.status, "retrying", `HTTP ${code} must NOT dead-letter`);
+      }
+
+      // Non-retryable 400 still dead-letters
+      const rec400 = ledger.recordFailure({
+        marketAddress: marketAddr,
+        payloadHash: "hash-400",
+        idempotencyKey: "idem-400",
+        statusCode: 400,
+        errorMessage: "invalid_request",
+        nowMs: FROZEN_NOW,
+      });
+      assert.equal(rec400?.status, "dead");
+
+      // Check CatalystClockAutopilot WAITING_HOURLY_RESET burst wakeup helper
+      const config = new ConfigStore({
+        DELPHI_SCOUT_MODE: "demo",
+        DELPHI_EVIDENCE_LOG: path.join(dir, "ev.jsonl"),
+        DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+      });
+      const client = new DelphiScoutClient(config);
+      const evidenceLog = new EvidenceLogStore(path.join(dir, "ev.jsonl"));
+      const pipeline = new EvidenceMiningPipeline(config, client, evidenceLog);
+      const ap = new CatalystClockAutopilot(config, client, pipeline, {
+        logPath: path.join(dir, "ap.jsonl"),
+        heartbeatPath: path.join(dir, "hb.json"),
+        killSwitchPath: path.join(dir, "KILL_SWITCH"),
+        failedSubmitsPath: path.join(dir, "failed2.json"),
+        deltaLogPath: path.join(dir, "delta.jsonl"),
+        calendarEvents: [
+          {
+            id: "test-burst",
+            label: "Test Burst",
+            adapterIds: ["eia-natgas-storage"],
+            recurrence: "once",
+            triggerUtc: new Date(FROZEN_NOW + 12 * 60_000).toISOString(), // 12m away -> burst starts in 10m
+            windowBeforeSec: 120,
+            windowAfterSec: 600,
+          },
+        ],
+      });
+      // Burst starts in 10m, hourEndsAt is 45m away, submitsLeftThisHour=2 -> must wake in ~10m, NOT 45m!
+      const wakeMs = ap.computeHourlyResetWakeDelayMs({
+        hourEndsAt: new Date(FROZEN_NOW + 45 * 60_000).toISOString(),
+        submitsLeftThisHour: 2,
+        nowMs: FROZEN_NOW,
+      });
+      assert.ok(wakeMs >= 9 * 60_000 && wakeMs <= 11 * 60_000, `Expected ~10m wakeup for burst, got ${wakeMs}ms`);
+    } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

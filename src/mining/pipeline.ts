@@ -646,10 +646,15 @@ export class EvidenceMiningPipeline {
     if (!cand) {
       throw new Error(`Candidate ${candidateId} not found.`);
     }
+    if (cand.status === "submitted") {
+      throw new Error(`Already submitted: candidate ${candidateId} was already dispatched.`);
+    }
 
     const cfg = this.config.getInternal();
     const note = (overrides?.note ?? cand.composedNote).trim();
     const links = overrides?.links ?? cand.links;
+    const payloadContentHash = computePayloadContentHash(note, links, cand.attachments);
+    const idempotencyKey = computeDeterministicIdempotencyKey(cand.marketAddress, payloadContentHash);
 
     // Re-evaluate Gatekeeper right before dispatch so edited notes/links,
     // fresh local claims, updated entry-state, and Strike Shield are ALWAYS enforced!
@@ -733,7 +738,9 @@ export class EvidenceMiningPipeline {
       entryState: freshEntryState,
       limits: freshLimits,
       existingSubmissions: freshExisting,
-      localLogEntries: this.evidenceLog.getForMarket(cand.marketAddress, cfg.mode),
+      localLogEntries: this.evidenceLog
+        .getForMarket(cand.marketAddress, cfg.mode)
+        .filter((e) => !(e.kind === "claim" && e.idempotencyKey === idempotencyKey)),
       approveThreshold: cfg.gatekeeperApproveThreshold,
       reviewThreshold: cfg.gatekeeperReviewThreshold,
       isFreshOfficialUpdate,
@@ -788,8 +795,6 @@ export class EvidenceMiningPipeline {
     }
 
     // Write-ahead log: persist deterministic Idempotency-Key + WIP claim BEFORE POST /v1/submissions
-    const payloadContentHash = computePayloadContentHash(note, links, cand.attachments);
-    const idempotencyKey = computeDeterministicIdempotencyKey(cand.marketAddress, payloadContentHash);
     this.evidenceLog.append({
       kind: "claim",
       mode: cfg.mode,
