@@ -1,3 +1,4 @@
+import { baseUnitsToUsdc } from "../util/money.js";
 import type {
   AttachmentPayload,
   CompetitionMarket,
@@ -365,11 +366,10 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       detail: `Cutoff is ${Math.round(minutesToCutoff)}m away; unsafe to submit.`,
     });
   } else {
-    const rawPotBase = entryState
-      ? Number(entryState.judgementPotRemainingBaseUnits)
-      : (market.judgmentPotUsdc ?? 0) * 1_000_000;
-    const potBase = Number.isFinite(rawPotBase) ? rawPotBase : 0;
-    if (potBase <= 0) {
+    const potUsdcPreflight = entryState
+      ? baseUnitsToUsdc(entryState.judgementPotRemainingBaseUnits)
+      : (market.judgmentPotUsdc ?? 0);
+    if (potUsdcPreflight <= 0) {
       warnings.push("Market judgment reward pot is empty (0 USDC.e); accepted evidence can only earn at settlement.");
     }
     if (standing?.tier === "restricted" || entryState?.restricted) {
@@ -383,7 +383,7 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       passed: true,
       severity: "hard",
       scoreImpact: 0,
-      detail: `Open with ${entryState?.remainingOnMarket ?? maxSlots}/${maxSlots} slots, strikes ${strikesInWindow}/${strikesBlockAt}, ${(potBase / 1_000_000).toFixed(2)} USDC.e pot left, ${Math.round(minutesToCutoff / 60)}h to cutoff.`,
+      detail: `Open with ${entryState?.remainingOnMarket ?? maxSlots}/${maxSlots} slots, strikes ${strikesInWindow}/${strikesBlockAt}, ${potUsdcPreflight.toFixed(2)} USDC.e pot left, ${Math.round(minutesToCutoff / 60)}h to cutoff.`,
     });
   }
 
@@ -853,10 +853,9 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   const totalScore = Math.max(0, Math.min(100, Math.round(rawTotal)));
 
   // Estimate confidence delta (percentage points) and expected USDC.e payout
-  const rawPotUsdc = entryState
-    ? Number(entryState.judgementPotRemainingBaseUnits) / 1_000_000
+  const potUsdc = entryState
+    ? baseUnitsToUsdc(entryState.judgementPotRemainingBaseUnits)
     : (market.judgmentPotUsdc ?? 0);
-  const potUsdc = Number.isFinite(rawPotUsdc) ? rawPotUsdc : (market.judgmentPotUsdc ?? 0);
 
   const estimatedConfidenceDeltaPp = Number(
     (

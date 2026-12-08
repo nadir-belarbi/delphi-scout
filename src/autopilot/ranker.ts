@@ -71,8 +71,8 @@ function clampProb(p: number): number {
 }
 
 /**
- * Hard sanity check: any single prediction-market evidence bundle claiming > 1.0 expected nats
- * is mathematically suspect and must be flagged/rejected!
+ * Empirical plausibility filter: a single evidence bundle claiming > 1.0 expected nats
+ * of log-score gain is treated as suspect and flagged (not a theoretical upper bound on KL divergence).
  */
 export function assertValidExpectedNats(nats: number, throwOnInvalid = false): boolean {
   const valid = Number.isFinite(nats) && nats >= 0 && nats <= 1.0;
@@ -111,6 +111,12 @@ export function computeExpectedLogScoreNats(params: {
  * - Removes arbitrary 1.5x contrarian boost; retains consensus penalty for >75% / <25% aligned markets.
  * - Penalizes smooth deterministic counters (Wikipedia) by 0.45x so real catalysts always rank higher.
  */
+/**
+ * Composite heuristic scaling constant converting expected log-score nats into a comparable
+ * dimensionless priority unit alongside expected settlement USD (1 nat ≈ 100 priority points).
+ */
+const NATS_TO_PRIORITY_SCORE_WEIGHT = 100;
+
 export function scoreEvNatsCandidate(params: {
   candidate: EvidenceCandidate;
   market: CompetitionMarket;
@@ -120,6 +126,7 @@ export function scoreEvNatsCandidate(params: {
   isCatalystBurst?: boolean;
   adapterHistoricalPrecision?: number | null;
   promotedAdapters?: Set<string>;
+  entryStatePotUsdc?: number | null;
   nowMs?: number;
 }): ExpectedGainResult {
   const { candidate, market, priorSubmissionsOnMarket } = params;
@@ -129,11 +136,14 @@ export function scoreEvNatsCandidate(params: {
   const pMarket = clampProb(market.odds.yes);
   const dir = candidate.direction.toUpperCase();
 
-  // Derive pModel honestly from model delta/direction
-  const rawShiftPp =
+  // Derive pModel honestly from model delta/direction (NaN-guarded and capped at 30pp)
+  const rawCandidateShift =
     candidate.shadowJudge && candidate.shadowJudge.configured
       ? candidate.shadowJudge.estimatedShiftPp
       : Math.max(2, candidate.derivedDeltaPp ?? candidate.gatekeeper.estimatedConfidenceDeltaPp);
+  const rawShiftPp = Number.isFinite(rawCandidateShift)
+    ? Math.min(30, Math.abs(rawCandidateShift))
+    : 0;
 
   const signedShift =
     dir === "NEUTRAL" ? 0 : dir === "NO" ? -Math.abs(rawShiftPp) / 100 : Math.abs(rawShiftPp) / 100;
@@ -200,16 +210,22 @@ export function scoreEvNatsCandidate(params: {
       : Math.max(0.15, Math.min(0.65, 0.58 - externalCrowdRisk * 0.004));
   const estimatedAcceptProb = Number(priorAccept.toFixed(2));
 
-  // Settlement EV (depends on directional probability resolving correctly!)
-  const pResolveCorrect = dir === "NO" ? 1 - pModel : pModel;
-  const maxSettlementUsd = 15.0;
-  const estimatedSettlementUsd = Number((pResolveCorrect * maxSettlementUsd).toFixed(2));
+  // Settlement EV (depends on directional probability resolving correctly; NEUTRAL earns 0 settlement EV!)
+  const maxSettlementUsd =
+    typeof market.settlementPotUsdc === "number" && Number.isFinite(market.settlementPotUsdc)
+      ? Math.max(0, market.settlementPotUsdc)
+      : 0;
+  const pResolveCorrect = dir === "NO" ? 1 - pModel : dir === "YES" ? pModel : 0;
+  const estimatedSettlementUsd =
+    dir === "NEUTRAL" ? 0 : Number((pResolveCorrect * maxSettlementUsd).toFixed(2));
 
-  // Pot depletion factor (missing pot treated conservatively at 0.5x)
+  // Pot depletion factor (prefer live entry-state remaining pot; missing pot treated conservatively at 0.5x)
   const potLeft =
-    typeof market.judgmentPotUsdc === "number" && Number.isFinite(market.judgmentPotUsdc)
-      ? market.judgmentPotUsdc
-      : null;
+    typeof params.entryStatePotUsdc === "number" && Number.isFinite(params.entryStatePotUsdc)
+      ? params.entryStatePotUsdc
+      : typeof market.judgmentPotUsdc === "number" && Number.isFinite(market.judgmentPotUsdc)
+        ? market.judgmentPotUsdc
+        : null;
   let potFactor = 1.0;
   if (potLeft === null) {
     potFactor = 0.5;
@@ -256,7 +272,7 @@ export function scoreEvNatsCandidate(params: {
   }
 
   const rawPriority =
-    (estimatedAcceptProb * (expectedNats * 100 + estimatedSettlementUsd) - riskPenalty) *
+    (estimatedAcceptProb * (expectedNats * NATS_TO_PRIORITY_SCORE_WEIGHT + estimatedSettlementUsd) - riskPenalty) *
     consensusFactor *
     freshnessFactor *
     potFactor *
@@ -264,7 +280,7 @@ export function scoreEvNatsCandidate(params: {
 
   return {
     expectedNats,
-    priorityScore: Number(Math.max(0, rawPriority).toFixed(2)),
+    priorityScore: Number.isFinite(rawPriority) ? Number(Math.max(0, rawPriority).toFixed(2)) : 0,
     pMarket: Number(pMarket.toFixed(4)),
     pModel: Number(pModel.toFixed(4)),
     pNew,

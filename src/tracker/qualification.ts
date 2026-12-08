@@ -8,18 +8,14 @@ import type {
   Submission,
 } from "../types.js";
 
+import { baseUnitsToUsdc } from "../util/money.js";
+
 const REQUIRED_JUDGED = 10;
 const REQUIRED_MARKETS = 3;
 const STANDARD_MAX_SLOTS = 3;
 const RESTRICTED_MAX_SLOTS = 1;
-const USDC_DECIMALS = 1_000_000;
 
-export function baseUnitsToUsdc(baseUnits: string | number | null | undefined): number {
-  if (baseUnits === null || baseUnits === undefined || baseUnits === "") return 0;
-  const parsed = Number(baseUnits);
-  if (!Number.isFinite(parsed)) return 0;
-  return parsed / USDC_DECIMALS;
-}
+export { baseUnitsToUsdc };
 
 /**
  * Computes exact Delphi Agent Arena: Evidence Mining qualification progress:

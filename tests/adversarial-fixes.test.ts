@@ -14,6 +14,7 @@ import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/ga
 import { EvidenceMiningPipeline } from "../src/mining/pipeline.js";
 import { startControlDeckServer } from "../src/server/index.js";
 import { EvidenceLogStore } from "../src/tracker/evidenceLog.js";
+import { baseUnitsToUsdc } from "../src/util/money.js";
 import type { CompetitionMarket, EvidenceCandidate } from "../src/types.js";
 
 const FROZEN_NOW = Date.parse("2026-12-08T12:00:00Z");
@@ -869,5 +870,38 @@ describe("FIX M1 — normalizeCompetitionMarket Strict Odds Pair & Date Fail-Clo
     assert.ok(pct62);
     assert.equal(pct62.odds.yes, 0.62);
     assert.equal(pct62.odds.no, 0.38);
+  });
+});
+
+describe("FIX M2 — BigInt Money Parsing & Ranker NEUTRAL / Cap / NaN Safety", () => {
+  it("M2: BigInt baseUnitsToUsdc rejects garbage/negative/decimals, parses 20000000 and >2^53, and ranker NEUTRAL yields 0 settlement USD", () => {
+    assert.equal(baseUnitsToUsdc("20000000"), 20);
+    assert.equal(baseUnitsToUsdc("1500000"), 1.5);
+    assert.equal(baseUnitsToUsdc("-5000000"), 0);
+    assert.equal(baseUnitsToUsdc("12.34"), 0);
+    assert.equal(baseUnitsToUsdc("abc"), 0);
+    assert.equal(baseUnitsToUsdc(""), 0);
+    assert.equal(baseUnitsToUsdc(null), 0);
+    assert.equal(baseUnitsToUsdc("9007199254740993000000"), 9007199254740993);
+
+    const market = makeTestMarket({ settlementPotUsdc: 30 });
+    const neutralCand = makeCandidate({ direction: "neutral", derivedDeltaPp: 12 });
+    const ev = scoreEvNatsCandidate({
+      candidate: neutralCand,
+      market,
+      priorSubmissionsOnMarket: 0,
+      nowMs: FROZEN_NOW,
+    });
+    assert.equal(ev.estimatedSettlementUsd, 0);
+    assert.equal(Number.isFinite(ev.priorityScore), true);
+
+    const nanCand = makeCandidate({ direction: "yes", derivedDeltaPp: Number.NaN });
+    const evNan = scoreEvNatsCandidate({
+      candidate: nanCand,
+      market,
+      priorSubmissionsOnMarket: 0,
+      nowMs: FROZEN_NOW,
+    });
+    assert.equal(Number.isFinite(evNan.priorityScore), true);
   });
 });

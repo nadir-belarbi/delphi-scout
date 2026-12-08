@@ -9,6 +9,7 @@ import {
 } from "../mining/pipeline.js";
 import { buildCatalystSchedule } from "../scheduler/catalystScheduler.js";
 import { shouldPauseAutoSubmitForStanding } from "../tracker/outcomeLoop.js";
+import { baseUnitsToUsdc } from "../util/money.js";
 import type { CompetitionMarket } from "../types.js";
 import {
   computeCycleSubmissionBudget,
@@ -952,6 +953,9 @@ export class CatalystClockAutopilot {
             isCatalystBurst: Boolean(activeBurst),
             adapterHistoricalPrecision: scRow && scRow.totalJudged >= 3 ? scRow.acceptanceRate : null,
             promotedAdapters: promotedSet,
+            entryStatePotUsdc: res.entryState
+              ? baseUnitsToUsdc(res.entryState.judgementPotRemainingBaseUnits)
+              : null,
             nowMs,
           });
           cand.expectedNats = ev.expectedNats;
