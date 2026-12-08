@@ -1,3 +1,4 @@
+import { isAutopilotEligibleCandidate, scoreEvNatsCandidate } from "../autopilot/ranker.js";
 import { isValidEthAddress } from "../config.js";
 import type {
   CompetitionMarket,
@@ -574,6 +575,9 @@ export interface DryRunCycleDeps {
   getLimits: () => Promise<EvidenceLimits | null>;
   getCandidates: () => EvidenceCandidate[];
   getLocalLogEntries: () => EvidenceLogEntry[];
+  promotedAdapters?: Set<string>;
+  isCatalystBurst?: boolean;
+  nowMs?: number;
 }
 
 /**
@@ -635,22 +639,77 @@ export async function runDryRunCoverageCycle(
       limits,
     });
 
-    const adapterAllowed =
-      deps.mode === "demo" ||
-      (cand.adapterId !== "rss-discovery-only" && cand.adapterId !== "tavily-discovery");
+    const marketObj = markets.find(
+      (m) => m.address.toLowerCase() === cand.marketAddress.toLowerCase(),
+    );
+    const activePriorSubs = existingSubmissions.filter((s) =>
+      s.markets.some((m) => {
+        if (m.marketAddress.toLowerCase() !== cand.marketAddress.toLowerCase()) return false;
+        const v = (m.verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+        return m.status !== "not_accepted" && (v.length === 0 || v === "accepted");
+      }),
+    );
+    const activePriorIds = new Set(activePriorSubs.map((s) => s.id));
+    const priorDirs = Array.from(
+      new Set(
+        localLogEntries
+          .filter(
+            (e) =>
+              e.kind === "submit" &&
+              e.id &&
+              activePriorIds.has(e.id) &&
+              (e.direction === "yes" || e.direction === "no"),
+          )
+          .map((e) => (e.direction === "yes" ? "YES" : "NO")),
+      ),
+    );
+    const priorMaxShift = localLogEntries
+      .filter(
+        (e) =>
+          e.kind === "submit" &&
+          e.id &&
+          activePriorIds.has(e.id) &&
+          typeof e.estimatedShiftPp === "number",
+      )
+      .reduce((max, e) => Math.max(max, Math.abs(e.estimatedShiftPp ?? 0)), 0);
+
+    const ev = marketObj
+      ? scoreEvNatsCandidate({
+          candidate: cand,
+          market: marketObj,
+          priorSubmissionsOnMarket: activePriorSubs.length,
+          priorDirectionsOnMarket: priorDirs,
+          priorMaxShiftOnMarket: priorMaxShift,
+          isCatalystBurst: deps.isCatalystBurst ?? false,
+          promotedAdapters: deps.promotedAdapters,
+          nowMs: deps.nowMs,
+        })
+      : null;
+
+    const autopilotEligible = ev
+      ? isAutopilotEligibleCandidate(
+          cand,
+          ev,
+          deps.mode,
+          deps.promotedAdapters,
+          deps.isCatalystBurst ?? false,
+        )
+      : false;
     const gateApproved =
       cand.gatekeeper.verdict === "APPROVE" && cand.gatekeeper.hardBlocks.length === 0;
-    const wouldSubmit = gateApproved && adapterAllowed && guard.allowed;
+    const wouldSubmit = gateApproved && autopilotEligible && guard.allowed;
 
-    if (!guard.allowed && gateApproved && adapterAllowed) {
+    if (!guard.allowed && gateApproved && autopilotEligible) {
       blockedByMarketGuardCount += 1;
     }
 
-    let reason = "READY (dry-run simulated accept)";
+    let reason = "READY (SIMULATED, not evidence — dry-run projection)";
     if (!gateApproved) {
       reason = cand.gatekeeper.hardBlocks[0] ?? `Gatekeeper ${cand.gatekeeper.verdict} (${cand.gatekeeper.totalScore}/100)`;
-    } else if (!adapterAllowed) {
-      reason = `Discovery-only adapter (${cand.adapterId ?? "unknown"}) blocked from live auto-submit`;
+    } else if (!autopilotEligible) {
+      reason =
+        ev?.reasons[0] ??
+        `Not eligible under autopilot policy (${cand.adapterId ?? "unknown"})`;
     } else if (!guard.allowed) {
       reason = guard.reasons[0] ?? guard.violations.join(", ");
     }
@@ -660,7 +719,7 @@ export async function runDryRunCoverageCycle(
       const simId = `dryrun-sim-${cand.id}`;
       simulatedSubmissions.push({
         id: simId,
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
         agentId: "dry-run-simulator",
         note: cand.composedNote,
         links: cand.links,
@@ -671,14 +730,14 @@ export async function runDryRunCoverageCycle(
             marketAddress: cand.marketAddress,
             status: "accepted",
             verdict: "Accepted",
-            reason: "Dry-run projection",
+            reason: "SIMULATED, not evidence (dry-run projection)",
             bounty: null,
             settlementUpTo: null,
           },
         ],
       });
       simulatedLocalLogs.push({
-        at: new Date().toISOString(),
+        at: new Date(deps.nowMs ?? Date.now()).toISOString(),
         kind: "submit",
         mode: deps.mode,
         agentId: "dry-run-simulator",
@@ -715,12 +774,19 @@ export async function runDryRunCoverageCycle(
     MIN_DISTINCT_MARKETS - projectedDiversity.distinctMarketsCount,
   );
 
-  const hasWalletInput = Boolean(deps.walletAddress.trim() || deps.dorahacksWalletAddress?.trim());
+  const delphiWalletTrim = deps.walletAddress.trim();
+  const dorahacksWalletTrim = (deps.dorahacksWalletAddress ?? "").trim();
+  const hasWalletInput = Boolean(delphiWalletTrim || dorahacksWalletTrim);
   const walletBinding = hasWalletInput
-    ? validateWalletBinding(
-        deps.walletAddress,
-        deps.dorahacksWalletAddress ?? deps.walletAddress,
-      )
+    ? dorahacksWalletTrim
+      ? validateWalletBinding(delphiWalletTrim, dorahacksWalletTrim)
+      : {
+          valid: false,
+          delphiWallet: delphiWalletTrim,
+          dorahacksWallet: "",
+          reason:
+            "DoraHacks wallet not provided (set DORAHACKS_WALLET_ADDRESS to verify wallet binding).",
+        }
     : null;
 
   return {
@@ -750,12 +816,19 @@ export async function runDryRunCoverageCycle(
  */
 export function formatDryRunReport(report: DryRunCycleReport): string {
   const targetBadge = report.meetsDiversityTarget ? "PASS" : "FAIL";
+  const walletLabel = report.walletValid
+    ? "YES"
+    : report.walletBindingReason?.includes("DoraHacks wallet not provided")
+      ? "NO (DoraHacks wallet unset)"
+      : report.walletBindingReason
+        ? "NO (Wallet binding mismatch)"
+        : "NO (Demo/Unset)";
   const lines = [
     `=== DELPHI EVIDENCE SCOUT — ZERO LIVE SPEND DRY-RUN ===`,
-    `Mode: ${report.modeLabel} | Live Submissions Sent: ${report.liveSubmissionsSent} | Wallet Valid: ${report.walletValid ? "YES" : "NO (Demo/Unset)"}`,
+    `Mode: ${report.modeLabel} | Live Submissions Sent: ${report.liveSubmissionsSent} | Wallet Valid: ${walletLabel}`,
     `Markets Scanned: ${report.marketsScanned} | Candidates Discovered: ${report.candidatesDiscovered} | Eligible: ${report.eligibleCount} | Guard-Blocked: ${report.blockedByMarketGuardCount}`,
     `Current Diversity:   ${report.currentDiversity.distinctMarketsCount}/${report.currentDiversity.requiredMarketsCount} distinct markets (${report.currentDiversity.judgedNonManipulationCount}/${report.currentDiversity.requiredJudgedCount} judged)`,
-    `Projected Diversity: ${report.projectedDiversity.distinctMarketsCount}/${report.projectedDiversity.requiredMarketsCount} distinct markets (${report.projectedDiversity.judgedNonManipulationCount}/${report.projectedDiversity.requiredJudgedCount} judged) | Target >=3 Markets: ${targetBadge} (Remaining Needed: ${report.remainingMarketsNeeded})`,
+    `Projected Diversity (SIMULATED, not evidence): ${report.projectedDiversity.distinctMarketsCount}/${report.projectedDiversity.requiredMarketsCount} distinct markets (${report.projectedDiversity.judgedNonManipulationCount}/${report.projectedDiversity.requiredJudgedCount} judged) | Target >=3 Markets: ${targetBadge} (Remaining Needed: ${report.remainingMarketsNeeded})`,
   ];
 
   if (!report.walletValid && report.walletBindingReason) {

@@ -32,9 +32,7 @@ async function main(): Promise<void> {
   const maxMarkets = Number(arg("max-markets") ?? 15);
   const maxPerMarket = Number(arg("max-per-market") ?? 2);
 
-  const dorahacksWalletAddress = (
-    process.env.DORAHACKS_WALLET_ADDRESS || cfg.walletAddress
-  ).trim();
+  const dorahacksWalletAddress = (process.env.DORAHACKS_WALLET_ADDRESS ?? "").trim();
 
   const report = await runDryRunCoverageCycle(
     {

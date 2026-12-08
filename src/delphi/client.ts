@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { resolveProjectPath, type ConfigStore } from "../config.js";
 import { evaluateMarketGuard, validateEvidenceUrls } from "../gatekeeper/marketGuard.js";
 import { assertNeutralEvidenceNote } from "../mining/noteComposer.js";
@@ -214,13 +215,15 @@ export class DelphiScoutClient {
     this.fetchFn = options?.fetch ?? ((...a) => fetch(...a));
     this.maxRetries = options?.maxRetries ?? (options?.fetch ? 0 : 2);
     this.simulator = options?.simulator ?? new DemoDelphiSimulator();
+    const logDir = path.dirname(config.getInternal().evidenceLogPath);
+    const defaultFindingsPath = process.env.DELPHI_SDK_FINDINGS_LOG
+      ? resolveProjectPath(process.env.DELPHI_SDK_FINDINGS_LOG)
+      : path.join(logDir, "sdk-findings.jsonl");
     this.sdkFindings =
       options?.sdkFindings ??
       (options?.fetch
         ? null
-        : new SdkFindingsLogger(
-            resolveProjectPath(process.env.DELPHI_SDK_FINDINGS_LOG || "logs/sdk-findings.jsonl"),
-          ));
+        : new SdkFindingsLogger(defaultFindingsPath));
     this.hydrateLocalLogsFromDisk();
   }
 
@@ -769,7 +772,7 @@ export class DelphiScoutClient {
           return {
             markets: fallbackMarkets,
             source: "delphi-rest-fallback",
-            note: "competition.delphi.fyi/markets.json is currently empty (pre-opening window). Showing Mainnet non-competition markets for inspection only — wait for 17:00 UTC competition markets to submit for leaderboard rank.",
+            note: "competition.delphi.fyi/markets.json returned 0 markets; showing Mainnet non-competition markets for inspection only — competition may not be open or has ended.",
           };
         }
       } catch (restErr) {
@@ -789,7 +792,7 @@ export class DelphiScoutClient {
     return {
       markets: [],
       source: "competition-markets-json",
-      note: "competition.delphi.fyi/markets.json currently returned 0 markets (competition opens 25 Nov 2026 at 17:00 UTC / 18:00 CET).",
+      note: "competition.delphi.fyi/markets.json returned 0 markets; competition may not be open or has ended.",
     };
   }
 

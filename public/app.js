@@ -826,7 +826,7 @@ function renderAutopilot() {
     badge.textContent = ap.activeBurst ? "BURST ACTIVE" : ap.inProgress ? "SCANNING..." : "AUTOPILOT ON";
     summary.textContent = ap.lastCycle
       ? `Cycle #${ap.lastCycle.cycleNumber}: ${ap.lastCycle.message} (Total auto-submitted: ${ap.totalSubmitted})`
-      : `Sniper active (${ap.backgroundIntervalMinutes}m loop + ${ap.burstPollSeconds || 5}s catalyst bursts).`;
+      : `Sniper active (${ap.backgroundIntervalMinutes}m loop + polls ${ap.burstPollSeconds || 5}s after each completed burst cycle).`;
     nextEl.textContent = ap.nextRunAt
       ? `Next scan: ${new Date(ap.nextRunAt).toLocaleTimeString()}`
       : "Running cycle now...";
@@ -898,7 +898,7 @@ document.getElementById("btn-autopilot")?.addEventListener("click", async () => 
         body: JSON.stringify({ intervalMinutes: 15, maxSubmitPerCycle: 2, runImmediately: true }),
       });
       showBanner(
-        "Catalyst-Clock Sniper Autopilot STARTED! Background 15m + 5s Catalyst Bursts + EV_nats ranker + 2/5 burst slot reserve active.",
+        "Catalyst-Clock Sniper Autopilot STARTED! Background 15m loop + polls 5s after each completed burst cycle (cycle time varies) + EV_nats ranker + 2/5 burst slot reserve active.",
         "ok",
       );
     }

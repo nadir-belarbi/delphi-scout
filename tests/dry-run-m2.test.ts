@@ -30,6 +30,8 @@ afterEach(() => {
   }
 });
 
+const FROZEN_NOW = Date.parse("2026-12-08T12:00:00Z");
+
 function makeMarket(address: string, isCompetitionMarket = true): CompetitionMarket {
   return {
     address,
@@ -37,8 +39,8 @@ function makeMarket(address: string, isCompetitionMarket = true): CompetitionMar
     category: "macro",
     status: "open",
     odds: { yes: 0.45, no: 0.55 },
-    closeAt: "2026-12-10T17:00:00Z",
-    evidenceCutoffAt: "2026-12-09T17:00:00Z",
+    closeAt: new Date(FROZEN_NOW + 48 * 3_600_000).toISOString(),
+    evidenceCutoffAt: new Date(FROZEN_NOW + 36 * 3_600_000).toISOString(),
     resolutionCriteria: "Official primary source release.",
     dataSources: ["https://example.gov/data"],
     judgmentPotUsdc: 25,
@@ -69,8 +71,8 @@ function makeCandidate(params: {
       publisher: "Official Registry",
       domain: "example.gov",
       url: params.url,
-      publishedAt: "2026-12-01",
-      retrievedAt: "2026-12-01T09:00:00Z",
+      publishedAt: new Date(FROZEN_NOW - 15 * 60_000).toISOString(),
+      retrievedAt: new Date(FROZEN_NOW).toISOString(),
       authorityTier: "official_registry",
       excerpt: params.note,
       englishSummary: params.note,
@@ -83,6 +85,16 @@ function makeCandidate(params: {
     composedNote: params.note,
     links: [params.url],
     attachments: [],
+    resolutionAudit: {
+      passed: true,
+      sourceAuthority: "Official Registry",
+      metric: "river level cm",
+      targetDate: "2026-12-10",
+      timezone: "UTC",
+      roundingRule: "exact",
+      ambiguousFields: [],
+      traps: [],
+    },
     gatekeeper: {
       verdict: "APPROVE",
       totalScore: params.score ?? 88,
@@ -102,7 +114,7 @@ function makeCandidate(params: {
       bundleItemCount: 2,
     },
     status: "discovered",
-    createdAt: "2026-12-01T09:00:00Z",
+    createdAt: new Date(FROZEN_NOW).toISOString(),
   };
 }
 
@@ -207,6 +219,7 @@ describe("M2 — Dry-Run Coverage Cycle & Diversity Verification", () => {
       getLimits: async () => null,
       getCandidates: () => candidates,
       getLocalLogEntries: () => [],
+      nowMs: FROZEN_NOW,
     };
 
     const report = await runDryRunCoverageCycle(deps);
