@@ -884,11 +884,15 @@ export class CatalystClockAutopilot {
         }
       }
 
-      const priorByMarket = new Map<string, { count: number; dirs: string[] }>();
+      const priorByMarket = new Map<string, { count: number; dirs: string[]; maxShiftPp: number }>();
       const localDirBySubId = new Map<string, "YES" | "NO">();
+      const localShiftBySubId = new Map<string, number>();
       for (const entry of this.pipeline.evidenceLog.getAll(cfg.mode, 2000)) {
         if (entry.id && (entry.direction === "yes" || entry.direction === "no")) {
           localDirBySubId.set(entry.id, entry.direction === "yes" ? "YES" : "NO");
+        }
+        if (entry.id && typeof entry.estimatedShiftPp === "number" && Number.isFinite(entry.estimatedShiftPp)) {
+          localShiftBySubId.set(entry.id, Math.abs(entry.estimatedShiftPp));
         }
       }
       try {
@@ -902,10 +906,12 @@ export class CatalystClockAutopilot {
               (verdictNorm.length > 0 && verdictNorm !== "accepted");
             if (isRejected) continue;
             const key = mk.marketAddress.toLowerCase();
-            const cur = priorByMarket.get(key) ?? { count: 0, dirs: [] };
+            const cur = priorByMarket.get(key) ?? { count: 0, dirs: [], maxShiftPp: 0 };
             cur.count += 1;
             const knownDir = localDirBySubId.get(s.id);
             if (knownDir) cur.dirs.push(knownDir);
+            const knownShift = localShiftBySubId.get(s.id) ?? 0;
+            if (knownShift > cur.maxShiftPp) cur.maxShiftPp = knownShift;
             priorByMarket.set(key, cur);
           }
         }
@@ -925,7 +931,7 @@ export class CatalystClockAutopilot {
           autoSubmit: false,
           isCatalystBurst: Boolean(activeBurst),
         });
-        const prior = priorByMarket.get(market.address.toLowerCase()) ?? { count: 0, dirs: [] };
+        const prior = priorByMarket.get(market.address.toLowerCase()) ?? { count: 0, dirs: [], maxShiftPp: 0 };
 
         for (const cand of res.candidates) {
           if (
@@ -942,6 +948,7 @@ export class CatalystClockAutopilot {
             market,
             priorSubmissionsOnMarket: prior.count,
             priorDirectionsOnMarket: prior.dirs,
+            priorMaxShiftOnMarket: prior.maxShiftPp,
             isCatalystBurst: Boolean(activeBurst),
             adapterHistoricalPrecision: scRow && scRow.totalJudged >= 3 ? scRow.acceptanceRate : null,
             promotedAdapters: promotedSet,

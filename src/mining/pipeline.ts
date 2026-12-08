@@ -254,7 +254,13 @@ export class EvidenceMiningPipeline {
     } catch {
       existingSubmissions = [];
     }
-    const localEntries = this.evidenceLog.getForMarket(market.address, cfg.mode);
+    const seededDemoLogs =
+      cfg.mode === "demo"
+        ? this.client.simulator
+            .getSeededLogEntries()
+            .filter((e) => e.marketAddress.toLowerCase() === market.address.toLowerCase())
+        : [];
+    const localEntries = [...seededDemoLogs, ...this.evidenceLog.getForMarket(market.address, cfg.mode)];
 
     // 3. Plan multilingual EN/AR/FR/ES queries & run Primary-Source Adapter Registry FIRST
     const queries = buildMultilingualQueryPlan(market);
@@ -738,9 +744,16 @@ export class EvidenceMiningPipeline {
       entryState: freshEntryState,
       limits: freshLimits,
       existingSubmissions: freshExisting,
-      localLogEntries: this.evidenceLog
-        .getForMarket(cand.marketAddress, cfg.mode)
-        .filter((e) => !(e.kind === "claim" && e.idempotencyKey === idempotencyKey)),
+      localLogEntries: [
+        ...(cfg.mode === "demo"
+          ? this.client.simulator
+              .getSeededLogEntries()
+              .filter((e) => e.marketAddress.toLowerCase() === cand.marketAddress.toLowerCase())
+          : []),
+        ...this.evidenceLog
+          .getForMarket(cand.marketAddress, cfg.mode)
+          .filter((e) => !(e.kind === "claim" && e.idempotencyKey === idempotencyKey)),
+      ],
       approveThreshold: cfg.gatekeeperApproveThreshold,
       reviewThreshold: cfg.gatekeeperReviewThreshold,
       isFreshOfficialUpdate,
@@ -837,6 +850,7 @@ export class EvidenceMiningPipeline {
         status: submission.status,
         verdict: submission.markets[0]?.verdict ?? null,
         bountyBaseUnits: submission.markets[0]?.bounty?.amount ?? null,
+        estimatedShiftPp: cand.derivedDeltaPp ?? cand.gatekeeper.estimatedConfidenceDeltaPp,
         code: submission.code ?? null,
       });
 

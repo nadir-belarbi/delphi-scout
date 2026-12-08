@@ -276,6 +276,31 @@ export class DemoDelphiSimulator {
     this.dailyRewardUsedBaseUnits = 9_300_000;
   }
 
+  getSeededLogEntries(): Array<{
+    at: string;
+    kind: "submit";
+    mode: "demo";
+    agentId: string | null;
+    marketAddress: string;
+    direction: "yes";
+    id: string;
+    links: string[];
+  }> {
+    return this.submissions
+      .filter((s) => s.id.startsWith("demo-sub-seed-"))
+      .map((s) => ({
+        at: s.createdAt,
+        kind: "submit" as const,
+        mode: "demo" as const,
+        agentId: s.agentId,
+        marketAddress: s.markets[0]?.marketAddress ?? "",
+        direction: "yes" as const,
+        id: s.id,
+        links: s.links,
+      }))
+      .filter((e) => e.marketAddress.length > 0);
+  }
+
   reset(seedInitialSubmissions = true): void {
     this.markets = buildDemoMarkets();
     this.submissions = [];

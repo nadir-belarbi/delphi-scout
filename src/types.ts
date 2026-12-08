@@ -419,6 +419,7 @@ export interface EvidenceLogEntry {
   status?: string;
   verdict?: string | null;
   bountyBaseUnits?: string | null;
+  estimatedShiftPp?: number;
   code?: string | null;
 }
 

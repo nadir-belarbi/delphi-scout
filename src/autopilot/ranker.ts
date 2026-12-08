@@ -224,10 +224,13 @@ export function scoreEvNatsCandidate(params: {
     const prevShift = params.priorMaxShiftOnMarket ?? 0;
     const incrementalShift = rawShiftPp - prevShift;
 
-    if (oppositePrior) {
+    if (priorDirs.length === 0 && dir !== "NEUTRAL") {
+      secondShotBlocked = true;
+      reasons.push("2nd-shot blocked: prior submission stance unknown (fail-closed anti-hedge).");
+    } else if (oppositePrior) {
       secondShotBlocked = true;
       reasons.push("2nd-shot blocked: opposing direction would hedge settlement payout.");
-    } else if (!params.isCatalystBurst && incrementalShift < 5) {
+    } else if (incrementalShift < 5) {
       secondShotBlocked = true;
       reasons.push(`2nd-shot blocked: requires new catalyst >=5 pp shift (delta ${incrementalShift.toFixed(1)} pp).`);
     }

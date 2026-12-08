@@ -285,13 +285,18 @@ export function evaluateMarketGuard(input: MarketGuardInput): MarketGuardDecisio
 
   const activeStances = new Set<"yes" | "no">();
   const rejectedIds = new Set<string>();
+  let unknownStance = 0;
   for (const sub of remoteMarketSubs) {
     if (isRejectedSubmission(sub, addrLower)) {
       rejectedIds.add(sub.id);
       continue;
     }
     const dir = localDirectionById.get(sub.id) ?? inferDirectionFromNote(sub.note);
-    if (dir) activeStances.add(dir);
+    if (dir) {
+      activeStances.add(dir);
+    } else {
+      unknownStance += 1;
+    }
   }
   for (const entry of localMarketSubmits) {
     if (entry.id && rejectedIds.has(entry.id)) continue;
@@ -310,6 +315,11 @@ export function evaluateMarketGuard(input: MarketGuardInput): MarketGuardDecisio
     violations.push("STANCE_CONFLICT");
     reasons.push(
       `Single-side stance lock: market already has active ${oppositeStance.toUpperCase()} evidence; opposing ${input.direction.toUpperCase()} submission would cancel out at settlement.`,
+    );
+  } else if (unknownStance > 0 && activeStances.size === 0 && input.direction !== "neutral") {
+    violations.push("STANCE_CONFLICT");
+    reasons.push(
+      `Stance unknown for ${unknownStance} active prior submission(s) (no local log); refusing to risk a hedge.`,
     );
   }
 

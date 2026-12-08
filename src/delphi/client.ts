@@ -950,7 +950,10 @@ export class DelphiScoutClient {
         : Array.from(this.cachedSubmissions.values());
       const existingIds = new Set(existingSubmissions.map((s) => s.id));
       const localLogEntries = this.isDemo()
-        ? this.cachedLocalLogs.filter((e) => e.mode === "demo" && (!e.id || existingIds.has(e.id)))
+        ? [
+            ...this.simulator.getSeededLogEntries(),
+            ...this.cachedLocalLogs.filter((e) => e.mode === "demo" && (!e.id || existingIds.has(e.id))),
+          ]
         : this.cachedLocalLogs.filter((e) => e.mode === cfg.mode);
 
       const guard = evaluateMarketGuard({

@@ -8,6 +8,8 @@ import { isAutopilotEligibleCandidate, scoreEvNatsCandidate } from "../src/autop
 import { CatalystClockAutopilot, FailedSubmitLedger } from "../src/autopilot/catalystClock.js";
 import { ConfigStore } from "../src/config.js";
 import { DelphiScoutClient } from "../src/delphi/client.js";
+import { evaluateInformationGain } from "../src/gatekeeper/informationGain.js";
+import { evaluateMarketGuard } from "../src/gatekeeper/marketGuard.js";
 import { resetShadowJudgeRuntimeState, runFastBurstShadowJudge } from "../src/gatekeeper/shadowJudge.js";
 import { EvidenceMiningPipeline } from "../src/mining/pipeline.js";
 import { startControlDeckServer } from "../src/server/index.js";
@@ -509,5 +511,107 @@ describe("FIX H3 & T1 — DNS Rebinding (Host + Origin) & Raw Path Traversal Pro
       await srv.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("FIX H4 — Unknown Prior Stance Fails Closed Across Guard, Gatekeeper & Ranker", () => {
+  it("H4: blocks YES candidate when active remote prior submission has unknown direction (empty local log), allows when local log confirms YES, blocks opposite NO", () => {
+    const market = makeTestMarket();
+    const remotePriorSub = {
+      id: "sub-remote-neutral-note-1",
+      createdAt: new Date(FROZEN_NOW - 3600_000).toISOString(),
+      agentId: "trilingual-evidence-scout",
+      note: "EIA (2026-12-07): Lower 48 storage baseline observed at 3,834 Bcf.",
+      links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-07"],
+      files: [],
+      status: "judged" as const,
+      markets: [
+        {
+          marketAddress: market.address,
+          status: "accepted" as const,
+          verdict: "accepted",
+          reason: "Accepted",
+          bounty: null,
+          settlementUpTo: null,
+        },
+      ],
+    };
+
+    // 1. Fresh/empty local log -> prior stance is UNKNOWN -> MUST fail closed with STANCE_CONFLICT!
+    const unknownGuard = evaluateMarketGuard({
+      marketAddress: market.address,
+      direction: "yes",
+      note: "EIA (2026-12-08): Working gas net withdrawal of 68 Bcf.",
+      links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+      markets: [market],
+      existingSubmissions: [remotePriorSub],
+      localLogEntries: [],
+    });
+    assert.equal(unknownGuard.allowed, false);
+    assert.ok(unknownGuard.violations.includes("STANCE_CONFLICT"));
+    assert.ok(unknownGuard.reasons.some((r) => /Stance unknown/i.test(r)));
+
+    // Also Check 5 in informationGain hard-blocks when stance is unknown
+    const cand = makeCandidate();
+    const gateUnknown = evaluateInformationGain({
+      market,
+      source: cand.source,
+      note: cand.composedNote,
+      links: cand.links,
+      attachments: [],
+      existingSubmissions: [remotePriorSub],
+      localLogEntries: [],
+      nowMs: FROZEN_NOW,
+    });
+    assert.equal(gateUnknown.verdict, "BLOCK");
+    assert.ok(gateUnknown.hardBlocks.some((b) => /Stance unknown/i.test(b)));
+
+    // Ranker secondShotBlocked MUST block when priorSubmissionsOnMarket > 0 & priorDirections empty
+    const evUnknown = scoreEvNatsCandidate({
+      candidate: cand,
+      market,
+      priorSubmissionsOnMarket: 1,
+      priorDirectionsOnMarket: [],
+      isCatalystBurst: true,
+      nowMs: FROZEN_NOW,
+    });
+    assert.equal(evUnknown.secondShotBlocked, true);
+
+    // 2. Local log confirms direction="yes" -> same-side YES is allowed
+    const localYesLog = [
+      {
+        at: remotePriorSub.createdAt,
+        kind: "submit" as const,
+        mode: "live" as const,
+        agentId: "trilingual-evidence-scout",
+        marketAddress: market.address,
+        direction: "yes" as const,
+        id: remotePriorSub.id,
+        links: remotePriorSub.links,
+      },
+    ];
+    const sameSideGuard = evaluateMarketGuard({
+      marketAddress: market.address,
+      direction: "yes",
+      note: "EIA (2026-12-08): Working gas net withdrawal of 68 Bcf.",
+      links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+      markets: [market],
+      existingSubmissions: [remotePriorSub],
+      localLogEntries: localYesLog,
+    });
+    assert.equal(sameSideGuard.allowed, true);
+
+    // 3. Opposite NO against local YES log -> STANCE_CONFLICT
+    const oppGuard = evaluateMarketGuard({
+      marketAddress: market.address,
+      direction: "no",
+      note: "EIA (2026-12-08): Working gas net withdrawal of 22 Bcf.",
+      links: ["https://ir.eia.gov/ngs/ngs.html?date=2026-12-08"],
+      markets: [market],
+      existingSubmissions: [remotePriorSub],
+      localLogEntries: localYesLog,
+    });
+    assert.equal(oppGuard.allowed, false);
+    assert.ok(oppGuard.violations.includes("STANCE_CONFLICT"));
   });
 });

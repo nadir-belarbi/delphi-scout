@@ -637,6 +637,7 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   }
   const priorDirections = new Set<EvidenceDirection>();
   const rejectedSubIds = new Set<string>();
+  let unknownPriorStanceCount = 0;
   for (const prev of marketSubmissions) {
     const mktEntry = prev.markets.find((sm) => sm.marketAddress.toLowerCase() === marketAddrLower);
     const verdictNorm = (mktEntry?.verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
@@ -648,7 +649,11 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
       continue;
     }
     const inferred = localDirectionById.get(prev.id) ?? inferDirectionFromNote(prev.note);
-    if (inferred) priorDirections.add(inferred);
+    if (inferred) {
+      priorDirections.add(inferred);
+    } else {
+      unknownPriorStanceCount += 1;
+    }
   }
   for (const entry of marketClaims) {
     if (entry.id && rejectedSubIds.has(entry.id)) continue;
@@ -661,8 +666,21 @@ export function evaluateInformationGain(input: GatekeeperInput): GatekeeperDecis
   const oppositeDir: EvidenceDirection | null =
     source.direction === "yes" ? "no" : source.direction === "no" ? "yes" : null;
   const hedgeConflict = Boolean(oppositeDir && priorDirections.has(oppositeDir));
+  const unknownStanceConflict =
+    unknownPriorStanceCount > 0 && priorDirections.size === 0 && source.direction !== "neutral";
 
-  if (hedgeConflict && oppositeDir) {
+  if (unknownStanceConflict) {
+    hardBlocks.push(
+      `Stance unknown for ${unknownPriorStanceCount} active prior submission(s) (no local log); refusing to risk a hedge.`,
+    );
+    checks.push({
+      name: "Settlement Netting (Anti-Hedge)",
+      passed: false,
+      severity: "hard",
+      scoreImpact: -15,
+      detail: `Stance unknown for ${unknownPriorStanceCount} active prior submission(s); fail-closed.`,
+    });
+  } else if (hedgeConflict && oppositeDir) {
     warnings.push(
       `Anti-hedge alert: Account already submitted ${oppositeDir.toUpperCase()} evidence on this market. Delphi nets settlement rewards per entrant per market, so opposing sides cancel out (auto-approval disabled; manual review required).`,
     );
