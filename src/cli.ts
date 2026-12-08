@@ -78,6 +78,11 @@ async function main(): Promise<void> {
     case "mine": {
       const marketAddr = arg("market");
       const autoSubmit = has("auto-submit");
+      if (autoSubmit && cfg.mode === "live") {
+        throw new Error(
+          "Direct `mine --auto-submit` is disabled in live mode to protect account standing. Use `autopilot --live` or review via Control Deck.",
+        );
+      }
       if (marketAddr) {
         const { markets } = await client.listMarkets();
         const found = markets.find((m) => m.address.toLowerCase() === marketAddr.toLowerCase());

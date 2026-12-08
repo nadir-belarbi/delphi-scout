@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { PrimaryAdapterRegistry } from "../adapters/registry.js";
 import { evidenceCardToDiscoveredSource, type EvidenceCard } from "../adapters/types.js";
-import { DUAL_AI_BURST_FAST_TRACK_ADAPTERS, scoreEvNatsCandidate } from "../autopilot/ranker.js";
+import {
+  DUAL_AI_BURST_FAST_TRACK_ADAPTERS,
+  isAutopilotEligibleCandidate,
+  scoreEvNatsCandidate,
+} from "../autopilot/ranker.js";
+import { baseUnitsToUsdc } from "../util/money.js";
 import type { ConfigStore } from "../config.js";
 import { DelphiApiError, type DelphiScoutClient } from "../delphi/client.js";
 import { evaluateCrowdingGate } from "../gatekeeper/crowdingGate.js";
@@ -630,12 +635,82 @@ export class EvidenceMiningPipeline {
     const standingPause = shouldPauseAutoSubmitForStanding(limits?.standing ?? entryState?.standing);
     if (opts?.autoSubmit && !standingPause.pause) {
       const maxPerMarket = opts.maxAutoSubmitPerMarket ?? (cfg.mode === "live" ? 1 : 2);
+      const promotedAdapters = new Set(
+        this.adapterScorecard
+          .summarize()
+          .filter((r) => r.calibratedStatus === "PROMOTED")
+          .map((r) => r.adapterId),
+      );
+      const activeSubs = existingSubmissions.filter((s) => {
+        const mk = s.markets.find(
+          (m) => m.marketAddress.toLowerCase() === market.address.toLowerCase(),
+        );
+        const v = (mk?.verdict ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+        return mk?.status !== "not_accepted" && (v.length === 0 || v === "accepted");
+      });
+      const activeSubIds = new Set(activeSubs.map((s) => s.id));
+      const priorDirs = Array.from(
+        new Set(
+          localEntries
+            .filter(
+              (e) =>
+                e.kind === "submit" &&
+                e.id &&
+                activeSubIds.has(e.id) &&
+                (e.direction === "yes" || e.direction === "no"),
+            )
+            .map((e) => (e.direction === "yes" ? "YES" : "NO")),
+        ),
+      );
+      const priorMaxShiftOnMarket = localEntries
+        .filter(
+          (e) =>
+            e.kind === "submit" &&
+            e.id &&
+            activeSubIds.has(e.id) &&
+            "estimatedShiftPp" in e &&
+            typeof e.estimatedShiftPp === "number",
+        )
+        .reduce(
+          (max, e) =>
+            Math.max(
+              max,
+              "estimatedShiftPp" in e && typeof e.estimatedShiftPp === "number"
+                ? Math.abs(e.estimatedShiftPp)
+                : 0,
+            ),
+          0,
+        );
       let submittedHere = 0;
       for (const cand of discovered) {
         if (submittedHere >= maxPerMarket) break;
         if (cand.status === "submitted") continue;
         if (cand.gatekeeper.verdict !== "APPROVE") continue;
-        if (cfg.mode === "live" && (cand.adapterId === "rss-discovery-only" || cand.adapterId === "tavily-discovery")) continue;
+        if (cfg.mode === "live") {
+          const ev = scoreEvNatsCandidate({
+            candidate: cand,
+            market,
+            priorSubmissionsOnMarket: activeSubs.length,
+            priorDirectionsOnMarket: priorDirs,
+            priorMaxShiftOnMarket,
+            isCatalystBurst: Boolean(opts.isCatalystBurst),
+            promotedAdapters,
+            entryStatePotUsdc: entryState
+              ? baseUnitsToUsdc(entryState.judgementPotRemainingBaseUnits)
+              : null,
+          });
+          if (
+            !isAutopilotEligibleCandidate(
+              cand,
+              ev,
+              "live",
+              promotedAdapters,
+              Boolean(opts.isCatalystBurst),
+            )
+          ) {
+            continue;
+          }
+        }
         try {
           const sub = await this.submitCandidate(cand.id);
           autoSubmitted.push(sub);

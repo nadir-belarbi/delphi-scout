@@ -32,6 +32,13 @@ export function sendJson(res: ServerResponse, status: number, payload: unknown):
   res.end(body);
 }
 
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("Request body too large (max 2 MB).");
+    this.name = "PayloadTooLargeError";
+  }
+}
+
 export async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -39,7 +46,8 @@ export async function readJsonBody(req: IncomingMessage): Promise<Record<string,
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > 2 * 1024 * 1024) {
-      throw new Error("Request body too large (max 2 MB).");
+      req.resume();
+      throw new PayloadTooLargeError();
     }
     chunks.push(buf);
   }
@@ -108,14 +116,19 @@ export async function handleApiRoute(
     // GET /api/status — consolidated dashboard snapshot
     if (method === "GET" && pathname === "/api/status") {
       const configPublic = ctx.config.getPublic();
-      const qualification = await ctx.pipeline.getQualificationProgress();
+      let qualification = null;
       let limits = null;
       let terms = null;
       let authWarning: string | null = null;
       try {
-        limits = (await ctx.client.getLimits()).data;
+        qualification = await ctx.pipeline.getQualificationProgress();
       } catch (e) {
         authWarning = e instanceof Error ? e.message : String(e);
+      }
+      try {
+        limits = (await ctx.client.getLimits()).data;
+      } catch (e) {
+        if (!authWarning) authWarning = e instanceof Error ? e.message : String(e);
       }
       try {
         terms = (await ctx.client.getTerms()).data;
@@ -148,11 +161,35 @@ export async function handleApiRoute(
     // POST /api/autopilot/start — Start Catalyst-Clock Sniper Autopilot daemon
     if (method === "POST" && pathname === "/api/autopilot/start") {
       const body = await readJsonBody(req);
+      let intervalMinutes = 15;
+      if (body.intervalMinutes !== undefined) {
+        if (
+          typeof body.intervalMinutes !== "number" ||
+          !Number.isInteger(body.intervalMinutes) ||
+          body.intervalMinutes < 5 ||
+          body.intervalMinutes > 120
+        ) {
+          sendJson(res, 400, { error: "intervalMinutes must be an integer between 5 and 120." });
+          return true;
+        }
+        intervalMinutes = body.intervalMinutes;
+      }
+      let maxSubmitPerCycle = 2;
+      if (body.maxSubmitPerCycle !== undefined) {
+        if (
+          typeof body.maxSubmitPerCycle !== "number" ||
+          !Number.isInteger(body.maxSubmitPerCycle) ||
+          body.maxSubmitPerCycle < 1 ||
+          body.maxSubmitPerCycle > 5
+        ) {
+          sendJson(res, 400, { error: "maxSubmitPerCycle must be an integer between 1 and 5." });
+          return true;
+        }
+        maxSubmitPerCycle = body.maxSubmitPerCycle;
+      }
       const status = ctx.autopilot.start({
-        backgroundIntervalMinutes:
-          typeof body.intervalMinutes === "number" ? body.intervalMinutes : 15,
-        maxSubmitPerCycle:
-          typeof body.maxSubmitPerCycle === "number" ? body.maxSubmitPerCycle : 2,
+        backgroundIntervalMinutes: intervalMinutes,
+        maxSubmitPerCycle,
         runImmediately: body.runImmediately !== false,
       });
       sendJson(res, 200, { autopilot: status });
@@ -178,6 +215,32 @@ export async function handleApiRoute(
     // POST /api/config — update mode, API key (in-memory only), wallet, agent headers, thresholds
     if (method === "POST" && pathname === "/api/config") {
       const body = await readJsonBody(req);
+      const cur = ctx.config.getPublic();
+      const nextApprove =
+        body.gatekeeperApproveThreshold !== undefined
+          ? body.gatekeeperApproveThreshold
+          : cur.gatekeeperApproveThreshold;
+      const nextReview =
+        body.gatekeeperReviewThreshold !== undefined
+          ? body.gatekeeperReviewThreshold
+          : cur.gatekeeperReviewThreshold;
+      if (
+        typeof nextApprove !== "number" ||
+        !Number.isFinite(nextApprove) ||
+        nextApprove < 0 ||
+        nextApprove > 100 ||
+        typeof nextReview !== "number" ||
+        !Number.isFinite(nextReview) ||
+        nextReview < 0 ||
+        nextReview > 100 ||
+        nextApprove <= nextReview
+      ) {
+        sendJson(res, 400, {
+          error:
+            "Gatekeeper thresholds must be finite numbers in [0, 100] with gatekeeperApproveThreshold > gatekeeperReviewThreshold.",
+        });
+        return true;
+      }
       const updated = ctx.config.update({
         mode: body.mode as ScoutMode | undefined,
         apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
@@ -200,16 +263,32 @@ export async function handleApiRoute(
       return true;
     }
 
-    // GET /api/markets — open competition markets + entry states
+    // GET /api/markets — open competition markets + concurrency-capped entry states (max 4 concurrent)
     if (method === "GET" && pathname === "/api/markets") {
       const list = await ctx.client.listMarkets();
       const entryStates: Record<string, unknown> = {};
+      const targets = list.markets.slice(0, 20);
+      let cursor = 0;
+      let rateLimited = false;
+      const workerCount = Math.min(4, targets.length);
       await Promise.all(
-        list.markets.slice(0, 20).map(async (m) => {
-          try {
-            entryStates[m.address.toLowerCase()] = (await ctx.client.getEntryState(m.address)).data;
-          } catch {
-            entryStates[m.address.toLowerCase()] = null;
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < targets.length) {
+            const idx = cursor;
+            cursor += 1;
+            const m = targets[idx]!;
+            if (rateLimited) {
+              entryStates[m.address.toLowerCase()] = null;
+              continue;
+            }
+            try {
+              entryStates[m.address.toLowerCase()] = (await ctx.client.getEntryState(m.address)).data;
+            } catch (err) {
+              entryStates[m.address.toLowerCase()] = null;
+              if (err instanceof DelphiApiError && err.status === 429) {
+                rateLimited = true;
+              }
+            }
           }
         }),
       );
@@ -225,8 +304,11 @@ export async function handleApiRoute(
       const body = await readJsonBody(req);
       const marketAddress = typeof body.marketAddress === "string" ? body.marketAddress.trim() : "";
       const autoSubmit = body.autoSubmit === true;
-      const maxPerMarket =
-        typeof body.maxPerMarket === "number" && body.maxPerMarket > 0 ? body.maxPerMarket : 2;
+      const rawMaxPerMarket =
+        typeof body.maxPerMarket === "number" && Number.isFinite(body.maxPerMarket)
+          ? Math.round(body.maxPerMarket)
+          : 2;
+      const maxPerMarket = Math.max(1, Math.min(3, rawMaxPerMarket));
 
       if (autoSubmit && ctx.config.getInternal().mode === "live") {
         sendJson(res, 400, {
@@ -577,8 +659,14 @@ export async function handleApiRoute(
       return true;
     }
 
-    // POST /api/demo/reset — resets Safe Dry-Run simulator state cleanly
+    // POST /api/demo/reset — resets Safe Dry-Run simulator state cleanly (409 in live mode)
     if (method === "POST" && pathname === "/api/demo/reset") {
+      if (ctx.config.getInternal().mode === "live") {
+        sendJson(res, 409, {
+          error: "Cannot reset Demo Simulator while operating in LIVE Mainnet mode.",
+        });
+        return true;
+      }
       const body = await readJsonBody(req);
       const seed = body.seed !== false;
       ctx.client.simulator.reset(seed);
@@ -592,6 +680,10 @@ export async function handleApiRoute(
     sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
     return true;
   } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      sendJson(res, 413, { error: err.message });
+      return true;
+    }
     if (err instanceof DelphiApiError) {
       sendJson(res, err.status >= 400 && err.status < 600 ? err.status : 500, {
         error: err.message,
@@ -605,7 +697,26 @@ export async function handleApiRoute(
       });
       return true;
     }
-    sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      err instanceof SyntaxError ||
+      /^(Request body|Invalid |Cannot |Wallet address|Blocked by|Safety-critical|Already submitted|Candidate .+ not found|Market .+ not found)/i.test(
+        msg,
+      )
+    ) {
+      sendJson(res, 400, { error: msg });
+      return true;
+    }
+    ctx.friction.record({
+      mode: ctx.config.getInternal().mode,
+      method,
+      endpoint: pathname,
+      status: 500,
+      latencyMs: 0,
+      errorCode: "internal_error",
+      errorMessage: msg.slice(0, 200),
+    });
+    sendJson(res, 500, { error: "Internal server error" });
     return true;
   }
 }

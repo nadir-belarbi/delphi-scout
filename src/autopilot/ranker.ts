@@ -352,11 +352,19 @@ export function computeCycleSubmissionBudget(params: {
   isCatalystBurst: boolean;
   reservedCatalystSlots?: number;
 }): number {
-  const reserved = params.reservedCatalystSlots ?? 2;
-  if (params.submitsLeftThisHour <= 0) return 0;
+  const submitsLeft = Number.isFinite(params.submitsLeftThisHour)
+    ? Math.max(0, Math.floor(params.submitsLeftThisHour))
+    : 0;
+  const maxPerCycle = Number.isFinite(params.maxSubmitPerCycle)
+    ? Math.max(0, Math.floor(params.maxSubmitPerCycle))
+    : 0;
+  const reserved = Number.isFinite(params.reservedCatalystSlots ?? 2)
+    ? Math.max(0, Math.floor(params.reservedCatalystSlots ?? 2))
+    : 2;
+  if (submitsLeft <= 0 || maxPerCycle <= 0) return 0;
   if (params.isCatalystBurst) {
-    return Math.min(params.maxSubmitPerCycle, params.submitsLeftThisHour);
+    return Math.min(maxPerCycle, submitsLeft);
   }
-  const availableForBackground = Math.max(0, params.submitsLeftThisHour - reserved);
-  return Math.min(params.maxSubmitPerCycle, availableForBackground);
+  const availableForBackground = Math.max(0, submitsLeft - reserved);
+  return Math.min(maxPerCycle, availableForBackground);
 }

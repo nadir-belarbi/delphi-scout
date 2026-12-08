@@ -286,31 +286,38 @@ export const openf1AbuDhabiAdapter: PrimaryAdapter = {
       })
       .catch(() => null);
 
-    if (sessRes && (sessRes.status === 401 || sessRes.status === 403)) {
+    const sessStatus = sessRes?.status ?? 0;
+    const sessNeedsFallback =
+      !sessRes ||
+      sessStatus === 401 ||
+      sessStatus === 403 ||
+      sessStatus === 429 ||
+      sessStatus >= 500;
+    if (sessNeedsFallback) {
       ctx.logFriction({
         adapterId: this.id,
         marketAddress: market.address,
         endpoint: OPENF1_SESSIONS_URL,
-        status: sessRes.status,
-        reason: `OpenF1 sessions gated (HTTP ${sessRes.status}) during live session; attempting Jolpica-F1 fallback.`,
+        status: sessStatus,
+        reason: `OpenF1 sessions unavailable (HTTP ${sessStatus}); attempting Jolpica-F1 fallback.`,
       });
       const fallback = await fetchJolpicaAbuDhabiQualifying(
         this.id,
         market,
         ctx,
-        sessRes.status,
+        sessStatus,
         OPENF1_SESSIONS_URL,
       );
       return fallback ? buildQualifyingEvidenceCard(this.id, market, ctx, fallback) : [];
     }
 
-    if (!sessRes || !sessRes.ok) {
+    if (!sessRes.ok) {
       ctx.logFriction({
         adapterId: this.id,
         marketAddress: market.address,
         endpoint: OPENF1_SESSIONS_URL,
-        status: sessRes?.status ?? 0,
-        reason: `OpenF1 Abu Dhabi sessions fetch failed (HTTP ${sessRes?.status ?? 0})`,
+        status: sessStatus,
+        reason: `OpenF1 Abu Dhabi sessions fetch failed (HTTP ${sessStatus})`,
       });
       return [];
     }
@@ -351,20 +358,21 @@ export const openf1AbuDhabiAdapter: PrimaryAdapter = {
       })
       .catch(() => null);
 
-    // Handle 401/403 during active session lock by falling back to Jolpica-F1 API
-    if (res && (res.status === 401 || res.status === 403)) {
+    // Handle 401/403/429/5xx/network errors by falling back to Jolpica-F1 API
+    const resStatus = res?.status ?? 0;
+    if (!res || resStatus === 401 || resStatus === 403 || resStatus === 429 || resStatus >= 500) {
       ctx.logFriction({
         adapterId: this.id,
         marketAddress: market.address,
         endpoint: resultUrl,
-        status: res.status,
-        reason: `OpenF1 session_result gated (HTTP ${res.status}); attempting Jolpica-F1 fallback.`,
+        status: resStatus,
+        reason: `OpenF1 session_result unavailable (HTTP ${resStatus}); attempting Jolpica-F1 fallback.`,
       });
       const fallback = await fetchJolpicaAbuDhabiQualifying(
         this.id,
         market,
         ctx,
-        res.status,
+        resStatus,
         resultUrl,
       );
       return fallback ? buildQualifyingEvidenceCard(this.id, market, ctx, fallback) : [];
@@ -429,7 +437,14 @@ export const openf1AbuDhabiAdapter: PrimaryAdapter = {
       typeof russell.position !== "number" ||
       !Number.isFinite(russell.position)
     ) {
-      return [];
+      const fallback = await fetchJolpicaAbuDhabiQualifying(
+        this.id,
+        market,
+        ctx,
+        resStatus,
+        usedUrl,
+      );
+      return fallback ? buildQualifyingEvidenceCard(this.id, market, ctx, fallback) : [];
     }
 
     const asOfDate = quali.date_end.slice(0, 10);

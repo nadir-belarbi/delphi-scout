@@ -4,7 +4,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { isAutopilotEligibleCandidate, scoreEvNatsCandidate } from "../src/autopilot/ranker.js";
+import { openf1AbuDhabiAdapter, JOLPICA_F1_QUALIFYING_URL } from "../src/adapters/openf1AbuDhabi.js";
+import { AdapterStateStore } from "../src/adapters/types.js";
+import { computeCycleSubmissionBudget, isAutopilotEligibleCandidate, scoreEvNatsCandidate } from "../src/autopilot/ranker.js";
 import { CatalystClockAutopilot, FailedSubmitLedger } from "../src/autopilot/catalystClock.js";
 import { ConfigStore } from "../src/config.js";
 import { DelphiApiError, DelphiScoutClient, normalizeCompetitionMarket } from "../src/delphi/client.js";
@@ -1109,6 +1111,156 @@ describe("FIX M5, M6, M7, M8 — Secret Linter, Numeric Dedup/URL Norm, Standing
       assert.equal(infer("https://api.weather.gov/gridpoints/OKX/34,38/forecast"), "nws-central-park-nyc");
       assert.equal(infer("https://api.jolpi.ca/ergast/f1/current/qualifying.json"), "openf1-abudhabi");
       assert.equal(infer("not a url"), "web-discovery");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("FIX M9, M10 & OpenF1 Fallback Broadening", () => {
+  it("M9: /api/demo/reset returns 409 in live mode, /api/autopilot/start validates integers, and /api/markets caps entry-state concurrency <= 4", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-m9-"));
+    const markets = Array.from({ length: 12 }, (_, i) =>
+      makeTestMarket({
+        address: `0x${String(i + 1).padStart(40, "a")}`,
+        question: `Will market #${i + 1} resolve YES?`,
+      }),
+    );
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("/markets.json")) {
+        return new Response(JSON.stringify(markets), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/entry-state")) {
+        inFlight += 1;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight -= 1;
+        return new Response(
+          JSON.stringify({ canSubmit: true, remainingOnMarket: 3, submittedOnMarket: 0 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+
+    const config = new ConfigStore({
+      DELPHI_SCOUT_MODE: "live",
+      DELPHI_API_ACCESS_KEY: "dlph_test_m9_secret_1234",
+      DELPHI_EVIDENCE_LOG: path.join(dir, "ev.jsonl"),
+      DELPHI_FRICTION_LOG: path.join(dir, "fr.jsonl"),
+    });
+    const srv = await startControlDeckServer({ port: 0, host: "127.0.0.1", config, fetch: mockFetch });
+    try {
+      // 1. /api/demo/reset MUST return 409 in live mode
+      const resetRes = await fetch(`${srv.url}/api/demo/reset`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seed: true }),
+      });
+      assert.equal(resetRes.status, 409);
+
+      // 2. /api/autopilot/start rejects invalid intervalMinutes / maxSubmitPerCycle with 400
+      const badStart = await fetch(`${srv.url}/api/autopilot/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ intervalMinutes: -5, maxSubmitPerCycle: 99 }),
+      });
+      assert.equal(badStart.status, 400);
+
+      // 3. /api/config rejects reviewThreshold >= approveThreshold with 400
+      const badThresh = await fetch(`${srv.url}/api/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gatekeeperApproveThreshold: 50, gatekeeperReviewThreshold: 70 }),
+      });
+      assert.equal(badThresh.status, 400);
+
+      // 4. GET /api/markets caps entry-state concurrency <= 4
+      const mktsRes = await fetch(`${srv.url}/api/markets`);
+      assert.equal(mktsRes.status, 200);
+      assert.ok(peakInFlight <= 4, `Expected peak entry-state concurrency <= 4, got ${peakInFlight}`);
+    } finally {
+      await srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("M10: computeCycleSubmissionBudget coerces NaN/Infinity to 0", () => {
+    assert.equal(
+      computeCycleSubmissionBudget({
+        submitsLeftThisHour: Number.NaN,
+        maxSubmitPerCycle: 2,
+        isCatalystBurst: true,
+      }),
+      0,
+    );
+    assert.equal(
+      computeCycleSubmissionBudget({
+        submitsLeftThisHour: 5,
+        maxSubmitPerCycle: Number.NaN,
+        isCatalystBurst: true,
+      }),
+      0,
+    );
+  });
+
+  it("OpenF1 Fallback Broadening: triggers Jolpica-F1 fallback on HTTP 500, 429, and network timeout", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-f1-broad-"));
+    try {
+      const f1Market = makeTestMarket({
+        address: "0xf4a6ea6e9a424efaaaf97fa7d8cd332ae7306994",
+        question: "Will Lando Norris finish ahead of George Russell in the 2026 Abu Dhabi GP per formula1.com?",
+        odds: { yes: 0.45, no: 0.55 },
+      });
+      const jolpicaBody = {
+        MRData: {
+          RaceTable: {
+            season: "2026",
+            Races: [
+              {
+                season: "2026",
+                round: "24",
+                raceName: "Abu Dhabi Grand Prix",
+                date: "2026-12-06",
+                Circuit: { circuitId: "yas_marina" },
+                QualifyingResults: [
+                  { number: "4", position: "1", Driver: { driverId: "norris", code: "NOR" } },
+                  { number: "63", position: "7", Driver: { driverId: "russell", code: "RUS" } },
+                ],
+              },
+            ],
+          },
+        },
+      };
+
+      for (const failureMode of ["500", "429", "timeout"] as const) {
+        const mockFetch: typeof fetch = async (input) => {
+          const url = String(input);
+          if (url.includes("api.openf1.org")) {
+            if (failureMode === "timeout") throw new Error("AbortError: timeout");
+            return new Response("Upstream error", { status: Number(failureMode) });
+          }
+          if (url === JOLPICA_F1_QUALIFYING_URL) {
+            return new Response(JSON.stringify(jolpicaBody), { status: 200 });
+          }
+          return new Response("Not Found", { status: 404 });
+        };
+
+        const cards = await openf1AbuDhabiAdapter.fetchEvidence(f1Market, {
+          fetchFn: mockFetch,
+          stateStore: new AdapterStateStore(path.join(dir, `state-${failureMode}.json`)),
+          logFriction: () => {},
+          nowMs: Date.parse("2026-12-05T15:05:00Z"),
+        });
+        assert.equal(cards.length, 1, `Expected Jolpica fallback on OpenF1 ${failureMode}`);
+        assert.equal(cards[0].sourceUrl, JOLPICA_F1_QUALIFYING_URL);
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
