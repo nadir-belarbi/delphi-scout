@@ -142,7 +142,11 @@ describe("FIX H1 — No-LLM-Key Fail-Closed & Fast-Burst Single-Model Separation
   it("H1a: runFastBurstShadowJudge with no LLM keys returns SKIPPED_NO_LLM fail-closed and candidate is ineligible in live mode", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h1a-"));
     try {
-      const market = makeTestMarket();
+      const liveNow = Date.now();
+      const market = makeTestMarket({
+        closeAt: new Date(liveNow + 48 * 3_600_000).toISOString(),
+        evidenceCutoffAt: new Date(liveNow + 36 * 3_600_000).toISOString(),
+      });
       const shadow = await runFastBurstShadowJudge({
         market,
         note: "EIA reports 68 Bcf net withdrawal.",
@@ -192,7 +196,11 @@ describe("FIX H1 — No-LLM-Key Fail-Closed & Fast-Burst Single-Model Separation
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h1b-"));
     resetShadowJudgeRuntimeState();
     try {
-      const market = makeTestMarket();
+      const liveNow = Date.now();
+      const market = makeTestMarket({
+        closeAt: new Date(liveNow + 48 * 3_600_000).toISOString(),
+        evidenceCutoffAt: new Date(liveNow + 36 * 3_600_000).toISOString(),
+      });
       const mockFetch: typeof fetch = async () =>
         new Response(
           JSON.stringify({
@@ -257,7 +265,11 @@ describe("FIX H2 — Write-Ahead Claim Retry, Ledger Classification & Burst Wake
   it("H2a: retry within 5 min after 503 failure is NOT self-blocked by its own write-ahead claim", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h2a-"));
     try {
-      const market = makeTestMarket();
+      const liveNow = Date.now();
+      const market = makeTestMarket({
+        closeAt: new Date(liveNow + 48 * 3_600_000).toISOString(),
+        evidenceCutoffAt: new Date(liveNow + 36 * 3_600_000).toISOString(),
+      });
       const config = new ConfigStore({
         DELPHI_SCOUT_MODE: "live",
         DELPHI_API_ACCESS_KEY: "dlph_test_secret_key_h2a",
@@ -635,7 +647,11 @@ describe("FIX H5 — Idempotency Replay Guard & Live marketAddress Validation", 
   it("H5: rejects empty/garbage marketAddress in live mode and never skips cap/stance check for claim-only or replayed keys", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h5-"));
     try {
-      const market = makeTestMarket();
+      const liveNow = Date.now();
+      const market = makeTestMarket({
+        closeAt: new Date(liveNow + 48 * 3_600_000).toISOString(),
+        evidenceCutoffAt: new Date(liveNow + 36 * 3_600_000).toISOString(),
+      });
       const evLogPath = path.join(dir, "ev.jsonl");
       // Pre-populate disk log with 3 submitted entries (cap reached) PLUS a claim-only entry for our idempotencyKey
       const key = "idem-claim-only-123";
@@ -726,7 +742,11 @@ describe("FIX H6 — Strict forceOverride Allowlist in Live Mode", () => {
   it("H6: forceOverride in live mode refuses to bypass cap, cutoff, hourly limit, stale-source, crowding, or non-competition blocks", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-h6-"));
     try {
-      const market = makeTestMarket();
+      const liveNow = Date.now();
+      const market = makeTestMarket({
+        closeAt: new Date(liveNow + 48 * 3_600_000).toISOString(),
+        evidenceCutoffAt: new Date(liveNow + 36 * 3_600_000).toISOString(),
+      });
       const config = new ConfigStore({
         DELPHI_SCOUT_MODE: "live",
         DELPHI_API_ACCESS_KEY: "dlph_test_h6_secret_1234",
@@ -1364,7 +1384,11 @@ describe("FIX D2, D3, D4, D6 & T6 — Dry-Run Wallet/Parity, Neutral Empty Marke
     // P1-7b: HTTP 404 model-not-found trips provider circuit breaker
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "delphi-d6-"));
     try {
-      const market = makeTestMarket();
+      const liveNow = Date.now();
+      const market = makeTestMarket({
+        closeAt: new Date(liveNow + 48 * 3_600_000).toISOString(),
+        evidenceCutoffAt: new Date(liveNow + 36 * 3_600_000).toISOString(),
+      });
       let calledUrls: string[] = [];
       const mock404Fetch: typeof fetch = async (u) => {
         calledUrls.push(String(u));
